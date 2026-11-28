@@ -1,13 +1,12 @@
-//! Coordinator page: a thread's goal and checklist plus the open backlog,
+//! Unified Tasks page: active thread checklists and open project backlogs
 //! rendered headless from state written through the core API (EN/RU).
 
 use agentdeck_core::Paths;
-use agentdeck_core::backlog::{self, NewEntry};
 use agentdeck_core::settings::{self, ApproverSettings, CoordinatorPoolEntry, CoordinatorSettings};
-use agentdeck_core::thread_state::{
-    self, ItemPatch, NewAssumption, NewInboxItem, RunMandate, RunPhase,
-};
+use agentdeck_core::tasks::{self, Actor, ClosePatch, NewTask, TaskPatch};
+use agentdeck_core::thread_state::{self, NewAssumption, NewInboxItem, RunMandate, RunPhase};
 use agentdeck_gui::app::{self, Message, Page};
+use agentdeck_gui::pages::coordinator as gcoord;
 use agentdeck_gui::pages::settings as gsettings;
 
 const SNAPSHOTS: &str = "tests/snapshots";
@@ -31,18 +30,8 @@ fn assert_snapshot(snapshot: &iced_test::simulator::Snapshot, stem: &str) {
     }
 }
 
-fn item(id: &str, title: &str, status: &str, note: &str, links: &[&str]) -> ItemPatch {
-    ItemPatch {
-        id: id.into(),
-        title: Some(title.into()),
-        status: Some(status.into()),
-        note: (!note.is_empty()).then(|| note.into()),
-        links: Some(links.iter().map(|l| l.to_string()).collect()),
-    }
-}
-
 #[test]
-fn coordinator_page_shows_checklist_and_backlog() {
+fn coordinator_page_shows_unified_checklist_and_backlog_and_hides_empty_completed() {
     let _env = lock_env();
     let dir = std::env::temp_dir().join(format!("agentdeck-gui-coord-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -61,6 +50,45 @@ fn coordinator_page_shows_checklist_and_backlog() {
     .unwrap();
     agentdeck_gui::i18n::set_language("en");
     let paths = Paths::new(dir.join("config"), dir.join("state"));
+
+    // Empty-checklist thread (no mandate/inbox): must NOT appear in UI.
+    thread_state::write(
+        &paths,
+        None,
+        "thread-empty",
+        Some("Empty thread goal"),
+        None,
+    )
+    .unwrap();
+
+    // Completed-checklist thread: hidden by default, visible when Completed toggle is ON.
+    thread_state::write(&paths, None, "thread-done", Some("Completed goal"), None).unwrap();
+    let (done_t, _) = tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "Already finished item".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tasks::update(
+        &paths,
+        None,
+        done_t.id,
+        Actor::Agent {
+            thread_id: Some("thread-done".into()),
+        },
+        TaskPatch {
+            done: Some("verified".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Active checklist thread with 1 closed + 2 open tasks.
     thread_state::write(
         &paths,
         None,
@@ -69,106 +97,160 @@ fn coordinator_page_shows_checklist_and_backlog() {
         None,
     )
     .unwrap();
-    thread_state::update_checklist(
+    let (t_cp, _) = tasks::add(
         &paths,
         None,
-        "thread-1",
-        Some("blockfield"),
-        &[
-            item("cp", "CP v2 cutover", "done", "", &["control-plane#88"]),
-            item(
-                "62",
-                "Public server split and archive",
-                "running",
-                "RC on the new pair",
-                &["gameplay#30"],
-            ),
-            item(
-                "deploy",
-                "Redeploy v2.83.3",
-                "blocked",
-                "waits for gameplay#30",
-                &[],
-            ),
-        ],
-        &[],
+        NewTask {
+            title: "CP v2 cutover".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-1".into()),
+            links: vec!["control-plane#88".into()],
+            ..Default::default()
+        },
     )
-    .map(|(s, _)| s)
     .unwrap();
+    tasks::update(
+        &paths,
+        None,
+        t_cp.id,
+        Actor::Agent {
+            thread_id: Some("thread-1".into()),
+        },
+        TaskPatch {
+            close: Some(ClosePatch {
+                pr: "control-plane#88".into(),
+                sha: "abc1234".into(),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "Public server split and archive".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-1".into()),
+            status: Some("running".into()),
+            note: "RC on the new pair".into(),
+            pr: "PR #30".into(),
+            links: vec!["gameplay#30".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "Redeploy v2.83.3".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-1".into()),
+            status: Some("blocked".into()),
+            note: "waits for gameplay#30".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Two open backlog tasks (unclaimed) in blockfield.
     for (title, labels) in [
         ("Flaky RC on cold VMs", vec!["partial"]),
         ("Pin the new pack", vec!["next-release"]),
     ] {
-        backlog::add(
+        tasks::add(
             &paths,
-            "blockfield",
-            NewEntry {
+            None,
+            NewTask {
                 title: title.into(),
+                project: Some("blockfield".into()),
                 labels: labels.into_iter().map(Into::into).collect(),
-                ..NewEntry::default()
+                ..Default::default()
             },
         )
         .unwrap();
     }
 
-    // Pin the save time so the snapshot does not change every run.
-    let file = paths.state_dir.join("threads/thread-1.json");
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    saved["updated"] = "2026-11-16T09:05:00Z".into();
-    std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let reports = paths.state_dir.join("coordinator/reports.jsonl");
-    let pinned: String = std::fs::read_to_string(&reports)
-        .unwrap()
-        .lines()
-        .map(|l| {
-            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
-            v["at"] = "2026-11-16T09:05:00Z".into();
-            v.to_string() + "\n"
-        })
-        .collect();
-    std::fs::write(&reports, pinned).unwrap();
+    // Pin timestamps so snapshots are deterministic.
+    for f in ["threads/thread-1.json", "threads/thread-done.json"] {
+        let file = paths.state_dir.join(f);
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        saved["updated"] = "2026-11-16T09:05:00Z".into();
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    }
+    let tfile = paths.state_dir.join("coordinator/tasks.json");
+    let mut tjson: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tfile).unwrap()).unwrap();
+    for t in tjson["tasks"].as_array_mut().unwrap() {
+        // Keep running task fresh so the snapshot does not flip to Stale over time.
+        t["updated"] = "2099-11-16T09:05:00Z".into();
+        t["created"] = "2026-11-16T09:05:00Z".into();
+    }
+    std::fs::write(&tfile, serde_json::to_vec(&tjson).unwrap()).unwrap();
+
     let data = agentdeck_gui::data::load(&paths);
-    assert_eq!(data.coordinators.len(), 1);
-    assert_eq!(data.backlogs.len(), 1, "{:?}", data.backlogs);
-    let mut state = app::State::for_tests(paths, data);
+    assert_eq!(data.tasks.len(), 6);
+    let mut state = app::State::for_tests(paths.clone(), data);
     let _ = app::update(&mut state, Message::SelectPage(Page::Coordinator));
     {
         let mut ui = iced_test::simulator(app::view(&state));
         ui.find("1/3").expect("progress pill");
         ui.find("Public server split and archive")
-            .expect("checklist item");
-        ui.find("Reports").expect("reports card");
+            .expect("checklist task");
+        ui.find("PR #30").expect("PR badge");
+        ui.find("Backlog · 2")
+            .expect("backlog heading on unified page");
+        ui.find("Flaky RC on cold VMs").expect("backlog task");
         assert!(
-            ui.find("Backlog blockfield · 2 open").is_err(),
-            "backlog belongs on its own tab"
+            ui.find("Empty thread goal").is_err(),
+            "empty checklist must not show in UI"
+        );
+        assert!(
+            ui.find("Already finished item").is_err(),
+            "completed checklist must be hidden by default"
         );
     }
-    let _ = app::update(&mut state, Message::SelectPage(Page::Backlog));
+
+    // Toggling Completed reveals completed checklists.
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::ToggleCompleted(true)),
+    );
     {
         let mut ui = iced_test::simulator(app::view(&state));
-        ui.find("Backlog blockfield · 2 open")
-            .expect("backlog heading");
-        ui.find("Flaky RC on cold VMs").expect("backlog item");
-        assert!(
-            ui.find("Public server split and archive").is_err(),
-            "progress checklist belongs on the Progress tab"
-        );
+        ui.find("Already finished item")
+            .expect("completed checklist revealed");
     }
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::ToggleCompleted(false)),
+    );
+
+    // Expanding a backlog task shows the owner close hint and actions, and owner can close it.
+    let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::ToggleTask(5)));
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        ui.find("Owner-side tasks without a PR can be closed here.")
+            .expect("owner close hint");
+        ui.find("Mark done").expect("owner close button");
+    }
+    let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::ToggleTask(5)));
+
     agentdeck_gui::i18n::set_language("ru");
     {
         let mut ui = iced_test::simulator(app::view(&state));
-        ui.find("Бэклог blockfield · открыто 2")
-            .expect("RU backlog heading");
+        ui.find("Бэклог · 2").expect("RU backlog heading");
     }
     agentdeck_gui::i18n::set_language("en");
-    let _ = app::update(&mut state, Message::SelectPage(Page::Coordinator));
+
     std::fs::create_dir_all(SNAPSHOTS).unwrap();
     for lang in ["en", "ru"] {
         agentdeck_gui::i18n::set_language(lang);
         let mut ui = iced_test::Simulator::with_size(
             iced::Settings::default(),
-            (760.0, 400.0),
+            (760.0, 460.0),
             app::view(&state),
         );
         let snapshot = ui
@@ -240,14 +322,57 @@ fn coordinator_phase_mandate_inbox_assumptions_and_owner_actions() {
     let (paths, dir) = test_env("coord-phase");
     agentdeck_gui::i18n::set_language("en");
     thread_state::write(&paths, None, "thread-9", Some("Ship the release"), None).unwrap();
-    let items = [
-        item("cp", "CP v2 cutover", "done", "", &[]),
-        item("62", "Public server split", "running", "", &[]),
-    ];
-    thread_state::update_checklist(&paths, None, "thread-9", None, &items, &[]).unwrap();
+    let (cp, _) = tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "CP v2 cutover".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-9".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tasks::update(
+        &paths,
+        None,
+        cp.id,
+        Actor::Agent {
+            thread_id: Some("thread-9".into()),
+        },
+        TaskPatch {
+            done: Some("cutover complete".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (split, _) = tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "Public server split".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("thread-9".into()),
+            status: Some("running".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     // Five quiet updates age the snapshot: the stale badge must show.
     for _ in 0..5 {
-        thread_state::update_checklist(&paths, None, "thread-9", None, &items, &[]).unwrap();
+        tasks::update(
+            &paths,
+            None,
+            split.id,
+            Actor::Agent {
+                thread_id: Some("thread-9".into()),
+            },
+            TaskPatch {
+                note: Some("tick".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     }
     thread_state::inbox_add(
         &paths,
@@ -306,6 +431,14 @@ fn coordinator_phase_mandate_inbox_assumptions_and_owner_actions() {
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     saved["updated"] = "2026-11-16T09:05:00Z".into();
     std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let tfile = paths.state_dir.join("coordinator/tasks.json");
+    let mut tjson: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tfile).unwrap()).unwrap();
+    for t in tjson["tasks"].as_array_mut().unwrap() {
+        t["updated"] = "2099-11-16T09:05:00Z".into();
+        t["created"] = "2026-11-16T09:05:00Z".into();
+    }
+    std::fs::write(&tfile, serde_json::to_vec(&tjson).unwrap()).unwrap();
 
     let data = agentdeck_gui::data::load(&paths);
     assert_eq!(data.coordinators.len(), 1);
@@ -612,13 +745,14 @@ fn mandate_grant_revoke_guards_scope_and_phase() {
         }
     }
 
-    // (a) No mandate: hint only, no Grant button, direct Grant refused.
+    // (a) No mandate and no tasks: thread is hidden (no empty checklist) and direct Grant refused.
     thread_state::write(&paths, None, "t-none", Some("goal"), None).unwrap();
     let mut state = app::State::for_tests(paths.clone(), agentdeck_gui::data::load(&paths));
     let _ = app::update(&mut state, Message::SelectPage(Page::Coordinator));
     {
         let mut ui = iced_test::simulator(app::view(&state));
-        ui.find("No mandate yet.").expect("no-mandate hint");
+        ui.find("No active tasks or checklists.")
+            .expect("empty state when no checklist or pending mandate");
         assert!(
             ui.find("Grant mandate").is_err(),
             "no Grant button without a mandate"
@@ -692,11 +826,13 @@ fn mandate_grant_revoke_guards_scope_and_phase() {
         },
     );
     assert!(granted.is_ok(), "intake grant: {granted:?}");
-    {
-        let mut ui = iced_test::simulator(app::view(&state));
-        ui.find("Granted").expect("granted pill");
-        ui.find("Revoke mandate").expect("revoke button");
-    }
+    let m_after = thread_state::read(&paths, None, "t-full")
+        .unwrap()
+        .unwrap()
+        .data
+        .mandate
+        .unwrap();
+    assert!(m_after.owner_granted);
 
     // (b) A mandate replaced on disk after the card rendered is rejected.
     thread_state::set_run_meta(
@@ -749,8 +885,6 @@ fn mandate_grant_revoke_guards_scope_and_phase() {
     let _ = app::update(&mut solo, Message::SelectPage(Page::Coordinator));
     {
         let mut ui = iced_test::simulator(app::view(&solo));
-        ui.find("Not granted")
-            .expect("completed run stays ungranted");
         assert!(
             ui.find("Grant mandate").is_err(),
             "completed run shows no Grant button"

@@ -274,14 +274,14 @@ fn coordinator_run_state_inbox_and_assumptions() {
     // until `state` is rewritten.
     let mut reqs = vec![call(
         10,
-        "checklist_update",
-        json!({"items": [{"id": "u1", "title": "Unit one"}]}),
+        "task_add",
+        json!({"title": "Unit one", "project": "blockfield", "in_checklist": true}),
     )];
     for i in 11..15 {
         reqs.push(call(
             i,
-            "checklist_update",
-            json!({"items": [{"id": "u1", "note": "still running"}]}),
+            "task_update",
+            json!({"id": "T-1", "note": "still running"}),
         ));
     }
     reqs.push(call(15, "state_read", json!({})));
@@ -542,14 +542,14 @@ fn coordinator_pool_checkpoint_and_hygiene_mcp_tools() {
     // 5 checklist updates make state stale -> checkpoint_check must refuse immediately.
     let mut stale_reqs = vec![call(
         10,
-        "checklist_update",
-        json!({"items": [{"id": "u1", "title": "Unit"}]}),
+        "task_add",
+        json!({"title": "Unit", "project": "blockfield", "in_checklist": true}),
     )];
     for i in 11..15 {
         stale_reqs.push(call(
             i,
-            "checklist_update",
-            json!({"items": [{"id": "u1", "note": format!("tick {i}")}]}),
+            "task_update",
+            json!({"id": 1, "note": format!("tick {i}")}),
         ));
     }
     stale_reqs.push(call(
@@ -1990,5 +1990,105 @@ fn stdout_write_error_exits_promptly_without_waiting_for_stdin_eof() {
         !status.success(),
         "stdout write failure must exit non-zero, got {status}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unified_tasks_mcp_lifecycle_and_guards() {
+    let dir = std::env::temp_dir().join(format!("agentdeck-mcp-tasks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/instances.toml"),
+        "version = 1\n\n[plugins]\nmcp-server = true\ncoordinator = true\n",
+    )
+    .unwrap();
+    let env = [("T3CODE_THREAD_ID", "task-thread-1")];
+    let replies = session_env(
+        &dir,
+        &env,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(
+                2,
+                "task_add",
+                json!({"title": "Backlog bug", "project": "blockfield", "pr": "PR #70"}),
+            ),
+            call(3, "task_list", json!({"scope": "backlog"})),
+            call(
+                4,
+                "task_claim",
+                json!({"ids": ["T-1"], "status": "running"}),
+            ),
+            call(5, "task_list", json!({"scope": "backlog"})),
+            call(6, "task_list", json!({"scope": "checklist"})),
+            // Cannot complete thread while T-1 is open.
+            call(7, "state_write", json!({"phase": "completed"})),
+            // Return T-1 to backlog -> backlog gets it back, completed now succeeds.
+            call(8, "task_return", json!({"ids": [1], "note": "deferred"})),
+            call(9, "task_list", json!({"scope": "backlog"})),
+            call(10, "state_write", json!({"phase": "completed"})),
+        ],
+    );
+    let names: Vec<&str> = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for tool in [
+        "task_list",
+        "task_add",
+        "task_claim",
+        "task_return",
+        "task_update",
+    ] {
+        assert!(names.contains(&tool), "missing {tool} in {names:?}");
+    }
+    for removed in [
+        "backlog_list",
+        "backlog_add",
+        "backlog_update",
+        "checklist_update",
+    ] {
+        assert!(
+            !names.contains(&removed),
+            "legacy {removed} must be removed"
+        );
+    }
+
+    let added: Value = serde_json::from_str(&text(&replies[1])).unwrap();
+    assert_eq!(added["ref"], "T-1");
+    assert_eq!(added["status"], "backlog");
+
+    let bl1: Value = serde_json::from_str(&text(&replies[2])).unwrap();
+    assert_eq!(bl1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(bl1["items"][0]["pr"], "PR #70");
+
+    let claimed: Value = serde_json::from_str(&text(&replies[3])).unwrap();
+    assert_eq!(claimed["claimed"], json!(["T-1"]));
+
+    // Once claimed, backlog has 0 items and checklist has 1.
+    let bl2: Value = serde_json::from_str(&text(&replies[4])).unwrap();
+    assert_eq!(bl2["items"].as_array().unwrap().len(), 0);
+    let cl: Value = serde_json::from_str(&text(&replies[5])).unwrap();
+    assert_eq!(cl["items"].as_array().unwrap().len(), 1);
+
+    // Completing thread refused while T-1 is open.
+    assert_eq!(replies[6]["result"]["isError"], true);
+    assert!(text(&replies[6]).contains("T-1"), "{}", text(&replies[6]));
+
+    // Return puts it back into backlog and unblocks completion.
+    let ret: Value = serde_json::from_str(&text(&replies[7])).unwrap();
+    assert_eq!(ret["returned"], json!(["T-1"]));
+    let bl3: Value = serde_json::from_str(&text(&replies[8])).unwrap();
+    assert_eq!(bl3["items"].as_array().unwrap().len(), 1);
+    assert!(
+        replies[9]["result"].get("isError").is_none(),
+        "{}",
+        text(&replies[9])
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

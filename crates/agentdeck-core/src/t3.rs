@@ -771,6 +771,122 @@ pub fn thread_count(t3_root: &Path, id: &str) -> anyhow::Result<Option<u64>> {
     }
 }
 
+/// One project registered in T3 Code (`projection_projects`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct T3Project {
+    pub id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub deleted: bool,
+}
+
+/// Read-only thread metadata from T3 Code (`orchestration_v2_projection_threads`
+/// joined with `projection_projects`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadMeta {
+    pub project_id: Option<String>,
+    pub project_title: Option<String>,
+    pub title: Option<String>,
+    pub archived: bool,
+    pub deleted: bool,
+}
+
+/// List all T3 projects from `statev2.sqlite` (read-only), sorted by title.
+/// Returns an empty list when `t3_root` or the database is absent.
+pub fn list_projects(t3_root: Option<&Path>) -> Vec<T3Project> {
+    let Some(root) = t3_root else {
+        return Vec::new();
+    };
+    let db = state_db(root);
+    if !db.exists() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT project_id, title, workspace_root, deleted_at IS NOT NULL \
+         FROM projection_projects ORDER BY title COLLATE NOCASE",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok(T3Project {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            workspace_root: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            deleted: row.get::<_, i64>(3)? != 0,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// Read-only metadata for a batch of T3 thread IDs using one SQLite connection.
+pub fn threads_meta(t3_root: Option<&Path>, ids: &[String]) -> BTreeMap<String, ThreadMeta> {
+    let mut out = BTreeMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let Some(root) = t3_root else {
+        return out;
+    };
+    let db = state_db(root);
+    if !db.exists() {
+        return out;
+    }
+    let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return out;
+    };
+    let projects: BTreeMap<String, String> = conn
+        .prepare("SELECT project_id, title FROM projection_projects")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT project_id, title, archived_at IS NOT NULL, deleted_at IS NOT NULL \
+         FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+    ) else {
+        return out;
+    };
+    for id in ids {
+        if out.contains_key(id) {
+            continue;
+        }
+        if let Ok((proj_id, title, archived, deleted)) = stmt.query_row([id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        }) {
+            let project_title = proj_id.as_deref().and_then(|p| projects.get(p).cloned());
+            out.insert(
+                id.clone(),
+                ThreadMeta {
+                    project_id: proj_id,
+                    project_title,
+                    title,
+                    archived,
+                    deleted,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Read-only metadata for a single T3 thread.
+pub fn thread_meta(t3_root: Option<&Path>, thread_id: &str) -> Option<ThreadMeta> {
+    threads_meta(t3_root, &[thread_id.to_string()]).remove(thread_id)
+}
+
 /// One read-only row per T3 instance.
 pub fn t3_status(paths: &Paths, t3_root: &Path) -> anyhow::Result<Vec<T3StatusRow>> {
     let raw = fs::read(settings_file(t3_root))

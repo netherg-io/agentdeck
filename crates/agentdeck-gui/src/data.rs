@@ -66,12 +66,18 @@ pub struct PluginRow {
     pub detail: Vec<String>,
 }
 
-/// One coordinator thread with saved state, for the Coordinator page.
+/// One coordinator thread with saved state or checklist tasks, for the Tasks page.
 #[derive(Debug, Clone, Default)]
 pub struct CoordRow {
     pub thread: String,
     /// T3's thread title, when T3 knows the thread.
     pub title: Option<String>,
+    /// T3 project ID this thread belongs to (when known).
+    pub project_id: Option<String>,
+    /// T3 project display title (when known).
+    pub project_name: Option<String>,
+    pub archived: bool,
+    pub deleted: bool,
     pub state: agentdeck_core::thread_state::ThreadState,
 }
 
@@ -89,8 +95,10 @@ pub struct Data {
     pub auto_apply: bool,
     /// Coordinator threads, newest update first (coordinator plugin on).
     pub coordinators: Vec<CoordRow>,
-    /// Open backlog items per project.
-    pub backlogs: Vec<(String, Vec<agentdeck_core::backlog::Entry>)>,
+    /// Unified tasks across all projects (open backlog, checklists, and closed).
+    pub tasks: Vec<agentdeck_core::tasks::Task>,
+    /// Active T3 projects (for project selectors and new-task form).
+    pub t3_projects: Vec<agentdeck_core::t3::T3Project>,
     /// Newest progress reports first.
     pub reports: Vec<agentdeck_core::thread_state::Report>,
 }
@@ -218,27 +226,64 @@ pub fn load(paths: &Paths) -> Data {
     data.auto_apply = agentdeck_core::sync::auto_apply_enabled(paths);
     if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
         let root = t3::t3_root().ok();
-        data.coordinators = agentdeck_core::thread_state::list(paths)
+        let store =
+            agentdeck_core::tasks::load_and_reconcile(paths, root.as_deref()).unwrap_or_default();
+        data.tasks = store.tasks;
+        data.t3_projects = t3::list_projects(root.as_deref())
             .into_iter()
-            .map(|(thread, state)| CoordRow {
-                title: agentdeck_core::thread_state::thread_title(root.as_deref(), &thread),
-                thread,
-                state,
+            .filter(|p| !p.deleted)
+            .collect();
+
+        let mut threads: Vec<(String, agentdeck_core::thread_state::ThreadState)> =
+            agentdeck_core::thread_state::list(paths);
+        let mut seen: std::collections::HashSet<String> =
+            threads.iter().map(|(id, _)| id.clone()).collect();
+        for task in &data.tasks {
+            if let Some(tid) = task.owner_thread.as_ref()
+                && seen.insert(tid.clone())
+            {
+                let st = agentdeck_core::thread_state::ThreadState {
+                    updated: task.updated.clone(),
+                    ..Default::default()
+                };
+                threads.push((tid.clone(), st));
+            }
+        }
+        threads.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
+
+        let ids: Vec<String> = threads.iter().map(|(id, _)| id.clone()).collect();
+        let metas = t3::threads_meta(root.as_deref(), &ids);
+        data.coordinators = threads
+            .into_iter()
+            .map(|(thread, state)| {
+                let meta = metas.get(&thread);
+                let mut project_id = meta.and_then(|m| m.project_id.clone());
+                let mut project_name = meta.and_then(|m| m.project_title.clone());
+                if project_id.is_none()
+                    && let Some(first_task) = data
+                        .tasks
+                        .iter()
+                        .find(|t| t.owner_thread.as_deref() == Some(thread.as_str()))
+                {
+                    project_id = Some(first_task.project_id.clone());
+                    project_name = Some(first_task.project_name.clone());
+                }
+                if project_id.is_none() && !state.project.is_empty() {
+                    project_id = Some(state.project.clone());
+                    project_name = Some(state.project.clone());
+                }
+                CoordRow {
+                    title: meta.and_then(|m| m.title.clone()),
+                    project_id,
+                    project_name,
+                    archived: meta.is_some_and(|m| m.archived),
+                    deleted: meta.is_some_and(|m| m.deleted),
+                    thread,
+                    state,
+                }
             })
             .collect();
         data.reports = agentdeck_core::thread_state::reports(paths, 15);
-        data.backlogs = agentdeck_core::backlog::projects(paths)
-            .into_iter()
-            .filter_map(|p| {
-                let items: Vec<_> = agentdeck_core::backlog::load(paths, &p)
-                    .ok()?
-                    .items
-                    .into_iter()
-                    .filter(|e| e.status == "open")
-                    .collect();
-                Some((p, items))
-            })
-            .collect();
     }
     data
 }

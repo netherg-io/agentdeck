@@ -180,17 +180,17 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   Gateway, models and key are set in the GUI under Image generation → Settings;
   **Check** verifies both models on the gateway's public model list for free.
 - `coordinator` — the `coordinator` skill (moved here from `router`) and the
-  coordinator tools of `agentdeck mcp-server`: `checklist_update` (per-T3-thread
-  progress items with status, note and links) and `backlog_list` /
-  `backlog_add` / `backlog_update` (a per-project backlog in
-  `~/.local/state/agentdeck/coordinator/backlog/<project>.json`; closing needs
-  the PR and merged SHA, or `done` with the evidence for work that has no PR). The GUI's Coordinator page shows every thread's goal,
-  checklist and the open backlog. After upgrading from 0.1.16 with `router`
-  on, run `agentdeck plugin enable coordinator` to keep the skill.
-  Every `checklist_update` that changes an item's status writes a report
-  (goal, N/M, what changed) to `coordinator/reports.jsonl` in the state dir,
-  shown on the Coordinator page, and raises an agentdeck desktop
-  notification.
+  unified task tools of `agentdeck mcp-server`: `task_list`, `task_add`,
+  `task_claim`, `task_return` and `task_update`, backed by a single store in
+  `~/.local/state/agentdeck/coordinator/tasks.json`. Every open task lives
+  either in a project's backlog or in exactly one T3 thread's checklist;
+  closing needs the PR and merged SHA, or `done` with evidence for work that
+  has no PR (or `reject` with a reason). The GUI's Tasks page shows active
+  checklists and backlog grouped by T3 project, hides empty and completed
+  checklists by default, and writes status-change reports to
+  `coordinator/reports.jsonl` with desktop notifications. After upgrading from
+  0.1.16 with `router` on, run `agentdeck plugin enable coordinator` to keep
+  the skill.
 - `mcp-server` — registers `agentdeck mcp-server` (stdio MCP) in every harness
   (Claude profiles, Codex, Antigravity, OpenCode) and adds an instruction block
   telling models to use it. Tools: `skills_list` (origins, invocation and

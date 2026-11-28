@@ -20,7 +20,7 @@ use agentdeck_coordinator::watchdog::{
     execute_action,
 };
 use agentdeck_core::settings::PROVIDER_OPENROUTER;
-use agentdeck_core::{Paths, Registry, plugins, t3, thread_state};
+use agentdeck_core::{Paths, Registry, plugins, t3, tasks, thread_state};
 use agentdeck_usage::daemon;
 use clap::Args;
 use tokio::sync::watch;
@@ -641,6 +641,9 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
 ) {
     let reg = Registry::load(paths).ok();
     let quotas = cmd_coordinator::collect_pool_quotas(cfg, reg.as_ref(), Some(t3_root));
+    let all_tasks = tasks::load_and_reconcile(paths, Some(t3_root))
+        .map(|s| s.tasks)
+        .unwrap_or_default();
     for (thread_id, state) in thread_state::list(paths) {
         if !matches!(
             state.phase,
@@ -656,11 +659,17 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                 continue;
             }
         };
+        let thread_tasks: Vec<_> = all_tasks
+            .iter()
+            .filter(|t| t.owner_thread.as_deref() == Some(thread_id.as_str()))
+            .cloned()
+            .collect();
+        let unblocked = state.has_unblocked_work(&thread_tasks);
         let snapshot = RunSnapshot {
             thread_id: thread_id.clone(),
             phase: map_phase(state.phase),
             sleep_until_epoch: state.sleep_until.as_deref().and_then(parse_epoch_rfc3339),
-            has_unblocked_work: state.has_unblocked_work(),
+            has_unblocked_work: unblocked,
         };
 
         let inside_idle_grace = now_epoch_secs.saturating_sub(observed.updated_at_epoch)
@@ -670,7 +679,7 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
             && !observed.hit_quota_limit
             && observed.pending_background_tasks == 0
             && !inside_idle_grace
-            && state.has_unblocked_work()
+            && unblocked
         {
             let input = CheckpointInput {
                 run_count_since_checkpoint: u32::try_from(
@@ -758,6 +767,8 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                 };
                 // Recheck current state before dispatching to T3 so a concurrent
                 // Completed/Intake transition is never woken needlessly.
+                let fresh_tasks =
+                    tasks::tasks_for_thread(paths, Some(t3_root), &thread_id).unwrap_or_default();
                 let still_eligible = thread_state::read(paths, Some(t3_root), &thread_id)
                     .ok()
                     .flatten()
@@ -765,7 +776,7 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                         f.inherited_from.is_none()
                             && f.data.phase == state.phase
                             && f.data.sleep_until == state.sleep_until
-                            && f.data.has_unblocked_work()
+                            && f.data.has_unblocked_work(&fresh_tasks)
                     });
                 if !still_eligible {
                     continue;
@@ -1212,21 +1223,18 @@ mod tests {
         )
         .unwrap();
 
-        // Seed thread_state as Running with open checklist item.
+        // Seed thread_state as Running with open checklist task.
         thread_state::write(&paths, Some(&t3_root), "t-wd", Some("Goal: ship"), None).unwrap();
-        thread_state::update_checklist(
+        tasks::add(
             &paths,
             Some(&t3_root),
-            "t-wd",
-            Some("proj"),
-            &[thread_state::ItemPatch {
-                id: "u1".into(),
-                title: Some("Unit 1".into()),
+            tasks::NewTask {
+                title: "Unit 1".into(),
+                project: Some("proj".into()),
+                owner_thread: Some("t-wd".into()),
                 status: Some("todo".into()),
-                links: None,
-                note: None,
-            }],
-            &[],
+                ..Default::default()
+            },
         )
         .unwrap();
         thread_state::set_run_meta(
@@ -1333,6 +1341,18 @@ mod tests {
                 _fresh_context: bool,
             ) -> anyhow::Result<()> {
                 if !self.completed_once.swap(true, Ordering::SeqCst) {
+                    tasks::update(
+                        &self.paths,
+                        Some(&self.t3_root),
+                        1,
+                        tasks::Actor::Agent {
+                            thread_id: Some(thread_id.to_string()),
+                        },
+                        tasks::TaskPatch {
+                            done: Some("finished".into()),
+                            ..Default::default()
+                        },
+                    )?;
                     thread_state::set_run_meta(
                         &self.paths,
                         Some(&self.t3_root),
@@ -1370,19 +1390,16 @@ mod tests {
         )
         .unwrap();
         thread_state::write(&paths, Some(&t3_root), "t-cas", Some("Goal: finish"), None).unwrap();
-        thread_state::update_checklist(
+        tasks::add(
             &paths,
             Some(&t3_root),
-            "t-cas",
-            Some("proj"),
-            &[thread_state::ItemPatch {
-                id: "u1".into(),
-                title: Some("Unit 1".into()),
+            tasks::NewTask {
+                title: "Unit 1".into(),
+                project: Some("proj".into()),
+                owner_thread: Some("t-cas".into()),
                 status: Some("todo".into()),
-                links: None,
-                note: None,
-            }],
-            &[],
+                ..Default::default()
+            },
         )
         .unwrap();
         thread_state::set_run_meta(
@@ -1480,19 +1497,16 @@ mod tests {
         )
         .unwrap();
 
-        thread_state::update_checklist(
+        tasks::add(
             &paths,
             Some(&t3_root),
-            "t-chk",
-            Some("proj"),
-            &[thread_state::ItemPatch {
-                id: "u1".into(),
-                title: Some("Unit 1".into()),
+            tasks::NewTask {
+                title: "Unit 1".into(),
+                project: Some("proj".into()),
+                owner_thread: Some("t-chk".into()),
                 status: Some("todo".into()),
-                links: None,
-                note: None,
-            }],
-            &[],
+                ..Default::default()
+            },
         )
         .unwrap();
         thread_state::apply_state_update(

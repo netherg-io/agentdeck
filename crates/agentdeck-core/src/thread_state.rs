@@ -25,44 +25,15 @@ pub struct Decision {
     pub text: String,
 }
 
-/// Checklist statuses, in display order of progress.
-pub const ITEM_STATUSES: [&str; 6] = ["todo", "running", "review", "done", "blocked", "held"];
-const MAX_ITEMS: usize = 200;
-
-/// One step of the session's goal, shown to the owner as a checklist.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Item {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-    /// PR, issue or backlog references (`repo#n`, URLs, `backlog:<project>#n`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<String>,
-    /// Current state in one line: what runs now, what blocks it.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub note: String,
-}
-
-/// Partial update of an item; absent fields keep their value.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ItemPatch {
-    pub id: String,
-    pub title: Option<String>,
-    pub status: Option<String>,
-    pub links: Option<Vec<String>>,
-    pub note: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ThreadState {
     pub state: String,
     pub updated: String,
     pub decisions: Vec<Decision>,
-    /// Backlog project this session works on (see `backlog`).
+    /// Legacy backlog project slug (kept optional for backward compatibility;
+    /// authoritative project mapping comes from T3 Code's `projection_projects`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checklist: Vec<Item>,
     /// Autonomous Run phase (default Intake for pre-existing threads).
     #[serde(default)]
     pub phase: RunPhase,
@@ -75,10 +46,10 @@ pub struct ThreadState {
     /// Assumptions: reversible decisions made autonomously, with revert hints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
-    /// Updated ONLY when `state` text is written, never on `checklist_update`.
+    /// Updated ONLY when `state` text is written, never on task/checklist updates.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state_updated_at: String,
-    /// Incremented on every `checklist_update`, reset when `state` is written.
+    /// Incremented on every checklist task change, reset when `state` is written.
     #[serde(default)]
     pub checklist_updates_since_state: u32,
     /// RFC3339 UTC timestamp when `phase == SleepingForQuota`.
@@ -215,19 +186,12 @@ pub struct NewAssumption {
 }
 
 impl ThreadState {
-    /// (done, total) over the checklist; `held` items do not count as open work.
-    pub fn progress(&self) -> (usize, usize) {
-        let total = self.checklist.iter().filter(|i| i.status != "held").count();
-        let done = self.checklist.iter().filter(|i| i.status == "done").count();
-        (done, total)
-    }
-
     /// True when the snapshot no longer reflects recent checklist movement:
-    /// 5+ checklist updates since the last `state` write, or a non-empty
-    /// checklist with a blank snapshot.
+    /// 5+ checklist updates since the last `state` write, or a blank snapshot
+    /// after checklist tasks were added/updated.
     pub fn state_stale(&self) -> bool {
         self.checklist_updates_since_state >= 5
-            || (self.state.trim().is_empty() && !self.checklist.is_empty())
+            || (self.state.trim().is_empty() && self.checklist_updates_since_state > 0)
     }
 
     /// Checkpoint gate: the snapshot must be fresh and non-empty. An empty
@@ -259,10 +223,11 @@ impl ThreadState {
         self.owner_inbox.iter().filter(|i| !i.resolved).count()
     }
 
-    /// True if any checklist item still needs work (not done/held/blocked),
-    /// excluding items parked in an unresolved Owner Inbox entry (matched by
-    /// item id, exact title or any link).
-    pub fn has_unblocked_work(&self) -> bool {
+    /// True if any open task in this thread's checklist still needs work
+    /// (`todo`, `running`, `review`), excluding tasks parked in an unresolved
+    /// Owner Inbox entry (matched by `T-<id>`, `#<id>`, numeric id, exact title,
+    /// `pr` or any link).
+    pub fn has_unblocked_work(&self, checklist_tasks: &[crate::tasks::Task]) -> bool {
         let parked: BTreeSet<&str> = self
             .owner_inbox
             .iter()
@@ -270,11 +235,15 @@ impl ThreadState {
             .flat_map(|i| i.blocked_items.iter().map(String::as_str))
             .filter(|s| !s.is_empty())
             .collect();
-        self.checklist.iter().any(|i| {
-            matches!(i.status.as_str(), "todo" | "running" | "review")
-                && !parked.contains(i.id.as_str())
-                && !parked.contains(i.title.as_str())
-                && !i.links.iter().any(|l| parked.contains(l.as_str()))
+        checklist_tasks.iter().any(|t| {
+            t.is_open()
+                && matches!(t.status.as_str(), "todo" | "running" | "review")
+                && !parked.contains(t.code().as_str())
+                && !parked.contains(format!("#{}", t.id).as_str())
+                && !parked.contains(t.id.to_string().as_str())
+                && !parked.contains(t.title.as_str())
+                && (t.pr.is_empty() || !parked.contains(t.pr.as_str()))
+                && !t.links.iter().any(|l| parked.contains(l.as_str()))
         })
     }
 }
@@ -418,7 +387,7 @@ fn reports_file(paths: &Paths) -> PathBuf {
     paths.state_dir.join("coordinator/reports.jsonl")
 }
 
-fn append_report(paths: &Paths, r: &Report) -> anyhow::Result<()> {
+pub(crate) fn append_report(paths: &Paths, r: &Report) -> anyhow::Result<()> {
     // Serialized by an exclusive flock so concurrent checklist updates from
     // several threads never race on the shared temp path or truncate lines.
     let dir = paths.state_dir.join("coordinator");
@@ -437,7 +406,7 @@ fn append_report(paths: &Paths, r: &Report) -> anyhow::Result<()> {
         .collect();
     lines.push(serde_json::to_string(r)?);
     let keep = lines.len().saturating_sub(MAX_REPORTS);
-    crate::backlog::save_text(&path, &(lines[keep..].join("\n") + "\n"))
+    crate::tasks::save_text(&path, &(lines[keep..].join("\n") + "\n"))
 }
 
 /// Newest reports first.
@@ -452,117 +421,17 @@ pub fn reports(paths: &Paths, limit: usize) -> Vec<Report> {
     out
 }
 
-/// Upsert checklist items by id (new ids need a title and get `todo` unless a
-/// status is given), drop `remove` ids, and optionally bind the backlog project.
-pub fn update_checklist(
+/// Increment `checklist_updates_since_state` when a task in `id`'s checklist
+/// changes. Does not overwrite `state_updated_at`.
+pub(crate) fn bump_checklist_updates(
     paths: &Paths,
     t3_root: Option<&Path>,
     id: &str,
-    project: Option<&str>,
-    items: &[ItemPatch],
-    remove: &[String],
-) -> anyhow::Result<(ThreadState, Option<Report>)> {
-    if let Some(p) = project {
-        crate::backlog::check_project(p)?;
-    }
-    for it in items {
-        if it.id.is_empty() || it.id.len() > 64 {
-            anyhow::bail!("item id must be 1-64 chars");
-        }
-        if let Some(st) = &it.status
-            && !ITEM_STATUSES.contains(&st.as_str())
-        {
-            anyhow::bail!("status {st:?} is not one of {}", ITEM_STATUSES.join(", "));
-        }
-    }
-    let mut before = Vec::new();
-    let state = mutate(paths, t3_root, id, |data, _| {
-        before = data
-            .checklist
-            .iter()
-            .map(|i| (i.id.clone(), i.status.clone()))
-            .collect();
-        // Snapshot freshness tracking: every checklist change ages `state`.
+) -> anyhow::Result<ThreadState> {
+    mutate(paths, t3_root, id, |data, _| {
         data.checklist_updates_since_state = data.checklist_updates_since_state.saturating_add(1);
-        if let Some(p) = project {
-            data.project = p.to_string();
-        }
-        data.checklist.retain(|i| !remove.contains(&i.id));
-        for it in items {
-            let pos = data.checklist.iter().position(|i| i.id == it.id);
-            let entry = match pos {
-                Some(n) => &mut data.checklist[n],
-                None => {
-                    let Some(title) = it.title.clone().filter(|t| !t.is_empty()) else {
-                        anyhow::bail!("new item {} needs a title", it.id);
-                    };
-                    data.checklist.push(Item {
-                        id: it.id.clone(),
-                        title,
-                        status: "todo".into(),
-                        ..Item::default()
-                    });
-                    data.checklist.last_mut().expect("just pushed")
-                }
-            };
-            if let Some(t) = it.title.clone().filter(|t| !t.is_empty()) {
-                entry.title = t;
-            }
-            if let Some(st) = &it.status {
-                entry.status = st.clone();
-            }
-            if let Some(l) = &it.links {
-                entry.links = l.clone();
-            }
-            if let Some(n) = &it.note {
-                entry.note = n.clone();
-            }
-        }
-        if data.checklist.len() > MAX_ITEMS {
-            anyhow::bail!("checklist over {MAX_ITEMS} items: group steps");
-        }
         Ok(())
-    })?;
-    let changes: Vec<Change> = state
-        .checklist
-        .iter()
-        .filter_map(|i| {
-            let from = before
-                .iter()
-                .find(|(id, _)| *id == i.id)
-                .map(|(_, s)| s.clone())
-                .unwrap_or_default();
-            (from != i.status).then(|| Change {
-                title: i.title.clone(),
-                from,
-                to: i.status.clone(),
-            })
-        })
-        .collect();
-    if changes.is_empty() {
-        return Ok((state, None));
-    }
-    let (done, total) = state.progress();
-    let report = Report {
-        at: state.updated.clone(),
-        thread: id.to_string(),
-        goal: state
-            .state
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(160)
-            .collect(),
-        done,
-        total,
-        changes,
-    };
-    // A lost report must not fail the checklist write the coordinator relies on.
-    if let Err(e) = append_report(paths, &report) {
-        eprintln!("coordinator report not saved: {e:#}");
-    }
-    Ok((state, Some(report)))
+    })
 }
 
 /// Set run metadata (phase, mandate, sleep deadline) and optionally record a
@@ -662,6 +531,17 @@ pub fn apply_state_update(
         && !valid_sleep_until(s)
     {
         anyhow::bail!("sleep_until {s:?} is not RFC3339 (YYYY-MM-DDTHH:MM:SSZ)");
+    }
+    if update.phase == Some(RunPhase::Completed) {
+        let open = crate::tasks::open_tasks_for_thread(paths, t3_root, id)?;
+        if !open.is_empty() {
+            let refs: Vec<String> = open.iter().map(|t| t.code()).collect();
+            anyhow::bail!(
+                "cannot set phase=completed while open tasks remain in this checklist ({}); \
+                 close each with task_update (close/done/reject) or return it to the backlog with task_return",
+                refs.join(", ")
+            );
+        }
     }
     mutate(paths, t3_root, id, |data, now| {
         if let Some(s) = update.state {
@@ -785,7 +665,7 @@ pub fn transition_phase_if(
     }
     let now = utc_now();
     data.updated = now;
-    crate::backlog::save_json(&path, &data)?;
+    crate::tasks::save_json(&path, &data)?;
     Ok(Some(data))
 }
 
@@ -1022,7 +902,7 @@ fn mutate(
     let now = utc_now();
     f(&mut data, &now)?;
     data.updated = now;
-    crate::backlog::save_json(&path, &data)?;
+    crate::tasks::save_json(&path, &data)?;
     Ok(data)
 }
 
@@ -1044,39 +924,67 @@ pub fn list(paths: &Paths) -> Vec<(String, ThreadState)> {
 }
 
 /// Short text for MCP `initialize` instructions: the snapshot's first line
-/// (the goal) and how to get the rest. Harnesses truncate long instructions,
-/// so the full state is a tool call away instead.
-pub fn instructions(found: Option<&Found>) -> String {
+/// (the goal), open checklist tasks, and how to get the rest. Harnesses
+/// truncate long instructions, so the full state is a tool call away instead.
+pub fn instructions(found: Option<&Found>, thread_tasks: &[crate::tasks::Task]) -> String {
     let base = "Long sessions keep their goal, scope, progress and the owner's verbatim decisions with \
         `state_read` / `state_write` (keyed by this T3 thread, kept across provider switches, handoffs \
-        and compaction). Write the snapshot at each checkpoint and every owner decision the moment it is given.";
-    let Some(f) = found else {
-        return base.to_string();
-    };
-    let goal: String = f
-        .data
-        .state
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(300)
-        .collect();
-    format!(
-        "{base}\nThis thread has saved state (updated {}, {} owner decisions{}{}). First line: {goal}\n\
-         Call `state_read` before acting after a handoff, compaction, limit pause or \"continue\", \
-         and follow it over any summary.",
-        f.data.updated,
-        f.data.decisions.len(),
-        match f.data.progress() {
-            (_, 0) => String::new(),
-            (d, t) => format!(", checklist {d}/{t}"),
-        },
-        f.inherited_from
-            .as_deref()
-            .map(|p| format!(", from forked thread {p}"))
-            .unwrap_or_default(),
-    )
+        and compaction). Write the snapshot at each checkpoint and every owner decision the moment it is given.\n\
+        Checklist law: every task lives either in a project backlog or in one thread's checklist. \
+        Keeping a checklist is optional, but once you add or claim tasks (`task_add` / `task_claim`), \
+        you must keep their statuses current (`task_update`) and before finishing either close each \
+        with proof (`close` {pr, sha}, `done` <evidence>, `reject` <reason>) or return it to the \
+        backlog (`task_return`). Owner-side tasks without a PR can also be closed by the owner in agentdeck GUI.";
+    let mut parts = vec![base.to_string()];
+    if let Some(f) = found {
+        let goal: String = f
+            .data
+            .state
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect();
+        let total = thread_tasks.len();
+        let done = thread_tasks.iter().filter(|t| t.is_closed()).count();
+        parts.push(format!(
+            "This thread has saved state (updated {}, {} owner decisions{}{}). First line: {goal}\n\
+             Call `state_read` before acting after a handoff, compaction, limit pause or \"continue\", \
+             and follow it over any summary.",
+            f.data.updated,
+            f.data.decisions.len(),
+            if total == 0 {
+                String::new()
+            } else {
+                format!(", checklist {done}/{total}")
+            },
+            f.inherited_from
+                .as_deref()
+                .map(|p| format!(", from forked thread {p}"))
+                .unwrap_or_default(),
+        ));
+    }
+    let open: Vec<&crate::tasks::Task> = thread_tasks.iter().filter(|t| t.is_open()).collect();
+    if !open.is_empty() {
+        let summary: Vec<String> = open
+            .iter()
+            .take(8)
+            .map(|t| format!("{} [{}] {}", t.code(), t.status, t.title))
+            .collect();
+        let more = if open.len() > 8 {
+            format!(" (+{} more)", open.len() - 8)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "Open tasks in this thread's checklist ({}): {}{}",
+            open.len(),
+            summary.join("; "),
+            more
+        ));
+    }
+    parts.join("\n")
 }
 
 pub(crate) fn utc_now() -> String {
@@ -1162,7 +1070,7 @@ mod tests {
         assert_eq!(s.decisions[0].text, "«Подтверждаю» deploys");
         let f = read(&paths, None, "t1").unwrap().unwrap();
         assert!(f.inherited_from.is_none());
-        assert!(instructions(Some(&f)).contains("First line: Goal: ship #71"));
+        assert!(instructions(Some(&f), &[]).contains("First line: Goal: ship #71"));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1188,84 +1096,54 @@ mod tests {
     }
 
     #[test]
-    fn checklist_upserts_and_counts() {
-        let (dir, paths) = fx("check");
-        let p = |id: &str, title: Option<&str>, status: Option<&str>| ItemPatch {
-            id: id.into(),
-            title: title.map(Into::into),
-            status: status.map(Into::into),
-            ..ItemPatch::default()
-        };
-        assert!(update_checklist(&paths, None, "t", None, &[p("a", None, None)], &[]).is_err());
-        assert!(
-            update_checklist(
-                &paths,
-                None,
-                "t",
-                None,
-                &[p("a", Some("A"), Some("nope"))],
-                &[]
-            )
-            .is_err()
-        );
-        let s = update_checklist(
-            &paths,
-            None,
-            "t",
-            Some("blockfield"),
-            &[
-                p("a", Some("A"), None),
-                p("b", Some("B"), Some("done")),
-                p("c", Some("C"), Some("held")),
-            ],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            (s.0.project.as_str(), s.0.progress()),
-            ("blockfield", (1, 2))
-        );
-        assert_eq!(s.1.unwrap().changes.len(), 3);
-        let s = update_checklist(
-            &paths,
-            None,
-            "t",
-            None,
-            &[p("a", None, Some("done"))],
-            &["c".into()],
-        )
-        .unwrap();
-        assert_eq!(s.0.progress(), (2, 2));
-        assert_eq!(s.0.checklist[0].title, "A");
-        let r = s.1.unwrap();
-        assert_eq!(
-            r.changes,
-            vec![Change {
-                title: "A".into(),
-                from: "todo".into(),
-                to: "done".into()
-            }]
-        );
-        assert_eq!((r.done, r.total), (2, 2));
-        // A note-only update is no report.
-        let note = ItemPatch {
-            id: "a".into(),
-            note: Some("merged".into()),
-            ..ItemPatch::default()
-        };
-        assert!(
-            update_checklist(&paths, None, "t", None, &[note], &[])
-                .unwrap()
-                .1
-                .is_none()
-        );
-        let saved = reports(&paths, 10);
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0].changes[0].to, "done");
+    fn completed_phase_refused_with_open_tasks() {
+        let (dir, paths) = fx("complete-guard");
         write(&paths, None, "t", Some("Goal: x"), None).unwrap();
-        let listed = list(&paths);
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].1.checklist.len(), 2);
+        let (task, _) = crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "Open item".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err = set_run_meta(
+            &paths,
+            None,
+            "t",
+            Some(RunPhase::Completed),
+            None,
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("T-1"), "{err}");
+        // Returning or closing allows completion.
+        crate::tasks::return_to_backlog(
+            &paths,
+            None,
+            crate::tasks::Actor::Agent {
+                thread_id: Some("t".into()),
+            },
+            &[task.id],
+            None,
+        )
+        .unwrap();
+        let s = set_run_meta(
+            &paths,
+            None,
+            "t",
+            Some(RunPhase::Completed),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.phase, RunPhase::Completed);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1296,7 +1174,7 @@ mod tests {
             "checklist": [{"id": "a", "title": "A", "status": "todo"}]
         });
         let path = paths.state_dir.join("threads").join("old.json");
-        crate::backlog::save_json(&path, &legacy).unwrap();
+        crate::tasks::save_json(&path, &legacy).unwrap();
         let f = read(&paths, None, "old").unwrap().unwrap();
         assert_eq!(f.data.phase, RunPhase::Intake);
         assert!(f.data.mandate.is_none());
@@ -1312,13 +1190,18 @@ mod tests {
     #[test]
     fn freshness_tracks_checklist_updates_until_state_write() {
         let (dir, paths) = fx("stale");
-        let p = |id: &str, title: Option<&str>| ItemPatch {
-            id: id.into(),
-            title: title.map(Into::into),
-            ..ItemPatch::default()
-        };
-        // Blank snapshot + checklist = stale.
-        update_checklist(&paths, None, "t", None, &[p("a", Some("A"))], &[]).unwrap();
+        // Blank snapshot + checklist task = stale.
+        let (task, _) = crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "A".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let s = load(&paths, "t").unwrap().unwrap();
         assert!(s.state_stale());
         assert_eq!(s.checklist_updates_since_state, 1);
@@ -1330,12 +1213,19 @@ mod tests {
         assert!(!s.state_updated_at.is_empty());
         // Five checklist updates without a state write = stale.
         for _ in 0..5 {
-            let note = ItemPatch {
-                id: "a".into(),
-                note: Some("still running".into()),
-                ..ItemPatch::default()
-            };
-            update_checklist(&paths, None, "t", None, &[note], &[]).unwrap();
+            crate::tasks::update(
+                &paths,
+                None,
+                task.id,
+                crate::tasks::Actor::Agent {
+                    thread_id: Some("t".into()),
+                },
+                crate::tasks::TaskPatch {
+                    note: Some("still running".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         }
         let s = load(&paths, "t").unwrap().unwrap();
         assert_eq!(s.checklist_updates_since_state, 5);
@@ -1417,19 +1307,31 @@ mod tests {
         assert_eq!(s.checkpoint_count, 1);
         assert!(!s.last_checkpoint_at.is_empty());
         // Age the snapshot, then a checkpoint must be refused.
-        let p = |id: &str, title: Option<&str>| ItemPatch {
-            id: id.into(),
-            title: title.map(Into::into),
-            ..ItemPatch::default()
-        };
-        update_checklist(&paths, None, "t", None, &[p("a", Some("A"))], &[]).unwrap();
+        let (task, _) = crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "A".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         for _ in 0..4 {
-            let note = ItemPatch {
-                id: "a".into(),
-                note: Some("n".into()),
-                ..ItemPatch::default()
-            };
-            update_checklist(&paths, None, "t", None, &[note], &[]).unwrap();
+            crate::tasks::update(
+                &paths,
+                None,
+                task.id,
+                crate::tasks::Actor::Agent {
+                    thread_id: Some("t".into()),
+                },
+                crate::tasks::TaskPatch {
+                    note: Some("n".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         }
         assert!(
             set_run_meta(&paths, None, "t", None, None, None, true).is_err(),
@@ -1482,47 +1384,89 @@ mod tests {
     #[test]
     fn unblocked_work_excludes_parked_inbox_items() {
         let (dir, paths) = fx("parked");
-        let p = |id: &str, title: &str| ItemPatch {
-            id: id.into(),
-            title: Some(title.into()),
-            links: Some(vec![format!("repo#{id}")]),
-            ..ItemPatch::default()
-        };
-        update_checklist(&paths, None, "t", None, &[p("a", "A")], &[]).unwrap();
-        assert!(load(&paths, "t").unwrap().unwrap().has_unblocked_work());
-        // Park by id; title and link matches count too.
+        let (a, _) = crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "A".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                links: vec!["repo#a".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
+        // Park by T-<id>; title and link matches count too.
         inbox_add(
             &paths,
             None,
             "t",
             NewInboxItem {
                 title: "need owner".into(),
-                blocked_items: vec!["a".into(), "A".into(), "repo#a".into()],
+                blocked_items: vec![a.code(), "A".into(), "repo#a".into()],
                 ..NewInboxItem::default()
             },
         )
         .unwrap();
-        assert!(!load(&paths, "t").unwrap().unwrap().has_unblocked_work());
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            !load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
         // A fresh todo item outside the inbox still counts.
-        update_checklist(
+        let (b, _) = crate::tasks::add(
             &paths,
             None,
-            "t",
-            None,
-            &[ItemPatch {
-                id: "b".into(),
-                title: Some("B".into()),
-                ..ItemPatch::default()
-            }],
-            &[],
+            crate::tasks::NewTask {
+                title: "B".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert!(load(&paths, "t").unwrap().unwrap().has_unblocked_work());
-        update_checklist(&paths, None, "t", None, &[], &["b".into()]).unwrap();
-        assert!(!load(&paths, "t").unwrap().unwrap().has_unblocked_work());
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
+        crate::tasks::return_to_backlog(
+            &paths,
+            None,
+            crate::tasks::Actor::Agent {
+                thread_id: Some("t".into()),
+            },
+            &[b.id],
+            None,
+        )
+        .unwrap();
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            !load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
         // Resolving the entry restores eligibility.
         inbox_resolve(&paths, None, "t", "inbox-1").unwrap();
-        assert!(load(&paths, "t").unwrap().unwrap().has_unblocked_work());
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1591,30 +1535,70 @@ mod tests {
     }
 
     #[test]
-    fn unblocked_work_ignores_done_held_blocked() {
+    fn unblocked_work_ignores_closed_and_blocked() {
         let (dir, paths) = fx("unblocked");
-        let p = |id: &str, title: &str, status: &str| ItemPatch {
-            id: id.into(),
-            title: Some(title.into()),
-            status: Some(status.into()),
-            ..ItemPatch::default()
-        };
-        update_checklist(
+        let (a, _) = crate::tasks::add(
             &paths,
             None,
-            "t",
-            None,
-            &[
-                p("a", "A", "done"),
-                p("b", "B", "held"),
-                p("c", "C", "blocked"),
-            ],
-            &[],
+            crate::tasks::NewTask {
+                title: "A".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
-        assert!(!load(&paths, "t").unwrap().unwrap().has_unblocked_work());
-        update_checklist(&paths, None, "t", None, &[p("d", "D", "review")], &[]).unwrap();
-        assert!(load(&paths, "t").unwrap().unwrap().has_unblocked_work());
+        crate::tasks::update(
+            &paths,
+            None,
+            a.id,
+            crate::tasks::Actor::Agent {
+                thread_id: Some("t".into()),
+            },
+            crate::tasks::TaskPatch {
+                done: Some("verified".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "C".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                status: Some("blocked".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            !load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
+        crate::tasks::add(
+            &paths,
+            None,
+            crate::tasks::NewTask {
+                title: "D".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                status: Some("review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tasks = crate::tasks::tasks_for_thread(&paths, None, "t").unwrap();
+        assert!(
+            load(&paths, "t")
+                .unwrap()
+                .unwrap()
+                .has_unblocked_work(&tasks)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1900,32 +1884,30 @@ mod tests {
     fn failed_checkpoint_rolls_back_decision() {
         let (dir, paths) = fx("rollback");
         write(&paths, None, "t", Some("Goal: x"), None).unwrap();
-        // Age the snapshot: 5 note-only checklist updates make it stale.
-        update_checklist(
+        // Age the snapshot: 5 checklist updates make it stale.
+        let (task, _) = crate::tasks::add(
             &paths,
             None,
-            "t",
-            None,
-            &[ItemPatch {
-                id: "a".into(),
-                title: Some("A".into()),
-                ..ItemPatch::default()
-            }],
-            &[],
+            crate::tasks::NewTask {
+                title: "A".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t".into()),
+                ..Default::default()
+            },
         )
         .unwrap();
         for _ in 0..5 {
-            update_checklist(
+            crate::tasks::update(
                 &paths,
                 None,
-                "t",
-                None,
-                &[ItemPatch {
-                    id: "a".into(),
+                task.id,
+                crate::tasks::Actor::Agent {
+                    thread_id: Some("t".into()),
+                },
+                crate::tasks::TaskPatch {
                     note: Some("still running".into()),
-                    ..ItemPatch::default()
-                }],
-                &[],
+                    ..Default::default()
+                },
             )
             .unwrap();
         }
@@ -1965,17 +1947,15 @@ mod tests {
                 let p = Paths::new(paths.config_dir.clone(), paths.state_dir.clone());
                 s.spawn(move || {
                     for i in 0..10 {
-                        update_checklist(
+                        crate::tasks::add(
                             &p,
                             None,
-                            "t",
-                            None,
-                            &[ItemPatch {
-                                id: format!("t{t}-i{i}"),
-                                title: Some(format!("item {t}-{i}")),
-                                ..ItemPatch::default()
-                            }],
-                            &[],
+                            crate::tasks::NewTask {
+                                title: format!("item {t}-{i}"),
+                                project: Some("blockfield".into()),
+                                owner_thread: Some("t".into()),
+                                ..Default::default()
+                            },
                         )
                         .unwrap();
                     }
