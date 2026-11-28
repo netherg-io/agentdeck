@@ -108,7 +108,8 @@ pub struct Family {
     pub burn: f64,
     pub profile: Option<String>,
     pub min_effort: Option<String>,
-    /// Highest ordinary effort the router selects or the hook accepts (roster `maxEffort`).
+    /// Highest ordinary effort the router selects or the hook accepts
+    /// (roster `maxEffort`).
     pub max_effort: Option<String>,
     pub spend_to_zero: bool,
     pub no_review: bool,

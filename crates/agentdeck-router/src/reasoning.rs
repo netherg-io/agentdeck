@@ -499,9 +499,15 @@ pub fn reasoning_target(
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
+    let rank = |v: &str| RANK.iter().position(|r| *r == v);
+    // The upward fallbacks must not cross the family ceiling either.
+    let above_ceiling = |v: &str| {
+        max_effort(model)
+            .is_some_and(|m| matches!((rank(v), rank(&m)), (Some(a), Some(b)) if a > b))
+    };
     if value
         .as_deref()
-        .is_none_or(|v| ["ultracode", "ultrathink"].contains(&v))
+        .is_none_or(|v| ["ultracode", "ultrathink"].contains(&v) || above_ceiling(v))
     {
         value = None;
     }
@@ -903,6 +909,10 @@ mod legacy_suite_tests {
             .collect();
         let c = serde_json::json!({"providers": [{"providerInstanceId": "antigravity",
             "driverKind": "antigravity", "models": models}]});
+        let sparse = serde_json::json!({"providers": [{"providerInstanceId": "antigravity",
+            "driverKind": "antigravity", "models": [{"id": "gemini-4-neon",
+            "options": [select("thought_level", &["low", "xhigh"])]}]}]});
+        assert!(reasoning_target(&sparse, "antigravity", "gemini-4-neon", 1).is_err());
         for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
             for (difficulty, value) in ["medium", "high", "high", "high"].iter().enumerate() {
                 assert_eq!(
