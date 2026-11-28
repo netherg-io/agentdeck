@@ -1228,7 +1228,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                                     &paths,
                                     t3_root.as_deref(),
                                     &thread,
-                                    Some("Returned by owner"),
+                                    None,
                                 )
                                 .map(|_| ())
                                 .map_err(|e| format!("{e:#}"))

@@ -327,7 +327,8 @@ fn match_t3_project<'a>(projects: &'a [T3Project], query: &str) -> Option<&'a T3
     {
         return Some(p);
     }
-    // 3. Slugified title match on active projects (e.g. "blockfield-launcher" -> "Blockfield Launcher")
+    // 3. Slugified title match on active projects
+    //    (e.g. "blockfield-launcher" -> "Blockfield Launcher")
     let q_slug = slugify(q);
     if !q_slug.is_empty()
         && let Some(p) = projects
@@ -1203,7 +1204,8 @@ pub fn claim(
             .find(|t| t.id == id)
             .expect("validated above");
         let prev_status = t.status.clone();
-        if t.owner_thread.as_deref() != Some(thread_id) {
+        let already_mine = t.owner_thread.as_deref() == Some(thread_id);
+        if !already_mine {
             target_changed = true;
             if let Some(other) = t.owner_thread.as_deref() {
                 moved_from.insert(other.to_string());
@@ -1214,7 +1216,10 @@ pub fn claim(
             }
         }
         t.owner_thread = Some(thread_id.to_string());
-        t.status = target_status.to_string();
+        // Re-claiming without a status keeps running/review/blocked progress.
+        if status.is_some() || !already_mine {
+            t.status = target_status.to_string();
+        }
         t.updated = now.clone();
         if prev_status != t.status {
             target_changed = true;
@@ -1434,14 +1439,16 @@ pub fn update(
         anyhow::bail!("no task T-{id}");
     };
 
-    // Cross-thread guard for agents mutating checklist status or closing another thread's task.
+    // Cross-thread guard: agents may not set status, close or reopen
+    // another thread's task.
     if let Actor::Agent { ref thread_id } = actor
         && let Some(owner) = t.owner_thread.as_deref()
         && thread_id.as_deref() != Some(owner)
         && (patch.status.is_some()
             || patch.close.is_some()
             || patch.done.is_some()
-            || patch.reject.is_some())
+            || patch.reject.is_some()
+            || patch.reopen)
     {
         let who = thread_id.as_deref().unwrap_or("<unbound>");
         anyhow::bail!(
@@ -1618,14 +1625,31 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
 
-    fn fx(tag: &str) -> (PathBuf, Paths) {
-        let dir =
-            std::env::temp_dir().join(format!("agentdeck-tasks-{tag}-{}", std::process::id()));
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Temp dir removed on drop, so a failing assertion does not leak it.
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for Guard {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn fx(tag: &str) -> (Guard, Paths) {
+        let dir = std::env::temp_dir().join(format!(
+            "agentdeck-tasks-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         let _ = fs::remove_dir_all(&dir);
-        (
-            dir.clone(),
-            Paths::new(dir.join("config"), dir.join("state")),
-        )
+        let paths = Paths::new(dir.join("config"), dir.join("state"));
+        (Guard(dir), paths)
     }
 
     fn seed_t3_db(dir: &Path) -> PathBuf {
@@ -1844,8 +1868,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(oc.closed.unwrap().kind, ClosedKind::Owner);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1913,8 +1935,6 @@ mod tests {
                 .as_deref(),
             Some("t-live")
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1993,13 +2013,11 @@ mod tests {
         let raw_thread: Value =
             serde_json::from_slice(&fs::read(th_dir.join("t-live.json")).unwrap()).unwrap();
         assert!(raw_thread.get("checklist").is_none());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn closing_already_closed_task_refused_and_preserves_record() {
-        let (dir, paths) = fx("double-close");
+        let (_dir, paths) = fx("double-close");
         let (t, _) = add(
             &paths,
             None,
@@ -2048,12 +2066,11 @@ mod tests {
         let saved = reloaded.tasks.iter().find(|x| x.id == t.id).unwrap();
         assert_eq!(saved.closed.as_ref().unwrap().kind, ClosedKind::Pr);
         assert_eq!(saved.closed.as_ref().unwrap().sha, "abcdef1");
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn steal_same_status_bumps_freshness_on_both_threads() {
-        let (dir, paths) = fx("steal-freshness");
+        let (_dir, paths) = fx("steal-freshness");
         thread_state::write(&paths, None, "t-a", Some("Goal: A"), None).unwrap();
         thread_state::write(&paths, None, "t-b", Some("Goal: B"), None).unwrap();
         let (t, _) = add(
@@ -2090,7 +2107,6 @@ mod tests {
                 .checklist_updates_since_state,
             1
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2157,13 +2173,11 @@ mod tests {
             .unwrap();
         assert_eq!(remapped.project_id, "p-bf");
         assert_eq!(remapped.project_name, "blockfield");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn unbound_agent_cannot_mutate_or_return_owned_checklist_task() {
-        let (dir, paths) = fx("unbound-guard");
+        let (_dir, paths) = fx("unbound-guard");
         let (t, _) = add(
             &paths,
             None,
@@ -2201,6 +2215,42 @@ mod tests {
         .to_string();
         assert!(err.contains("belongs to thread t-owner"), "{err}");
 
-        let _ = fs::remove_dir_all(dir);
+        // Another thread may not reopen (and so unassign) the owner's task.
+        let err = update(
+            &paths,
+            None,
+            t.id,
+            Actor::Agent {
+                thread_id: Some("t-other".into()),
+            },
+            TaskPatch {
+                reopen: true,
+                ..TaskPatch::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("belongs to thread t-owner"), "{err}");
+    }
+
+    #[test]
+    fn reclaim_without_status_keeps_progress() {
+        let (_dir, paths) = fx("reclaim-status");
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Owned".into(),
+                project: Some("agentdeck".into()),
+                owner_thread: Some("t-owner".into()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap();
+        claim(&paths, None, "t-owner", &[t.id], Some("running"), false).unwrap();
+        let (got, _, _) = claim(&paths, None, "t-owner", &[t.id], None, false).unwrap();
+        assert_eq!(got[0].status, "running");
+        let (got, _, _) = claim(&paths, None, "t-owner", &[t.id], Some("review"), false).unwrap();
+        assert_eq!(got[0].status, "review");
     }
 }
