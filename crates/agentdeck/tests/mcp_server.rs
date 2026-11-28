@@ -2092,3 +2092,77 @@ fn unified_tasks_mcp_lifecycle_and_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bound_session_cannot_spoof_other_thread_in_task_writes() {
+    let dir = std::env::temp_dir().join(format!("agentdeck-mcp-task-authz-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/instances.toml"),
+        "version = 1\n\n[plugins]\nmcp-server = true\ncoordinator = true\n",
+    )
+    .unwrap();
+
+    // Thread B creates a checklist task of its own.
+    let env_b = [("T3CODE_THREAD_ID", "thread-b")];
+    let setup = session_env(
+        &dir,
+        &env_b,
+        &[call(
+            1,
+            "task_add",
+            json!({"title": "B task", "project": "blockfield", "in_checklist": true}),
+        )],
+    );
+    assert!(
+        setup[0]["result"].get("isError").is_none(),
+        "{}",
+        text(&setup[0])
+    );
+
+    // Thread A tries to pass explicit `thread: "thread-b"` to every mutating task tool.
+    let env_a = [("T3CODE_THREAD_ID", "thread-a")];
+    let replies = session_env(
+        &dir,
+        &env_a,
+        &[
+            call(
+                2,
+                "task_update",
+                json!({"id": "T-1", "thread": "thread-b", "status": "blocked"}),
+            ),
+            call(
+                3,
+                "task_claim",
+                json!({"ids": ["T-1"], "thread": "thread-b"}),
+            ),
+            call(
+                4,
+                "task_return",
+                json!({"ids": ["T-1"], "thread": "thread-b"}),
+            ),
+            call(
+                5,
+                "task_add",
+                json!({"title": "Spoofed", "project": "blockfield", "in_checklist": true, "thread": "thread-b"}),
+            ),
+        ],
+    );
+    for (idx, r) in replies.iter().enumerate() {
+        assert_eq!(
+            r["result"]["isError"],
+            true,
+            "call {idx} must be rejected: {}",
+            text(r)
+        );
+        assert!(
+            text(r).contains("cannot mutate tasks for thread"),
+            "call {idx} unexpected message: {}",
+            text(r)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

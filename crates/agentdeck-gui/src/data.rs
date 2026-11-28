@@ -227,7 +227,7 @@ pub fn load(paths: &Paths) -> Data {
     if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
         let root = t3::t3_root().ok();
         let store =
-            agentdeck_core::tasks::load_and_reconcile(paths, root.as_deref()).unwrap_or_default();
+            agentdeck_core::tasks::load_readonly(paths, root.as_deref()).unwrap_or_default();
         data.tasks = store.tasks;
         data.t3_projects = t3::list_projects(root.as_deref())
             .into_iter()

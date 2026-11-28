@@ -13,6 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -792,35 +793,45 @@ pub struct ThreadMeta {
 }
 
 /// List all T3 projects from `statev2.sqlite` (read-only), sorted by title.
-/// Returns an empty list when `t3_root` or the database is absent.
-pub fn list_projects(t3_root: Option<&Path>) -> Vec<T3Project> {
+/// Returns `Ok(Vec::new())` when `t3_root` or the database file is absent, and
+/// returns `Err` when the database exists but cannot be opened or queried.
+pub fn try_list_projects(t3_root: Option<&Path>) -> anyhow::Result<Vec<T3Project>> {
     let Some(root) = t3_root else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let db = state_db(root);
     if !db.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT project_id, title, workspace_root, deleted_at IS NOT NULL \
-         FROM projection_projects ORDER BY title COLLATE NOCASE",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok(T3Project {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            workspace_root: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            deleted: row.get::<_, i64>(3)? != 0,
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening T3 database {}", db.display()))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, title, workspace_root, deleted_at IS NOT NULL \
+             FROM projection_projects ORDER BY title COLLATE NOCASE",
+        )
+        .context("preparing T3 projects query")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(T3Project {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                workspace_root: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                deleted: row.get::<_, i64>(3)? != 0,
+            })
         })
-    }) else {
-        return Vec::new();
-    };
-    rows.flatten().collect()
+        .context("querying T3 projects")?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.context("reading T3 project row")?);
+    }
+    Ok(out)
+}
+
+/// List all T3 projects from `statev2.sqlite` (read-only), sorted by title.
+/// Returns an empty list when `t3_root` or the database is absent or unreadable.
+pub fn list_projects(t3_root: Option<&Path>) -> Vec<T3Project> {
+    try_list_projects(t3_root).unwrap_or_default()
 }
 
 /// Read-only metadata for a batch of T3 thread IDs using one SQLite connection.

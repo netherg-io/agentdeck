@@ -641,9 +641,13 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
 ) {
     let reg = Registry::load(paths).ok();
     let quotas = cmd_coordinator::collect_pool_quotas(cfg, reg.as_ref(), Some(t3_root));
-    let all_tasks = tasks::load_and_reconcile(paths, Some(t3_root))
-        .map(|s| s.tasks)
-        .unwrap_or_default();
+    let all_tasks = match tasks::load_and_reconcile(paths, Some(t3_root)) {
+        Ok(store) => store.tasks,
+        Err(e) => {
+            eprintln!("agentdeck watchdog: failed to load task store: {e:#}");
+            return;
+        }
+    };
     for (thread_id, state) in thread_state::list(paths) {
         if !matches!(
             state.phase,
@@ -767,8 +771,15 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                 };
                 // Recheck current state before dispatching to T3 so a concurrent
                 // Completed/Intake transition is never woken needlessly.
-                let fresh_tasks =
-                    tasks::tasks_for_thread(paths, Some(t3_root), &thread_id).unwrap_or_default();
+                let fresh_tasks = match tasks::tasks_for_thread(paths, Some(t3_root), &thread_id) {
+                    Ok(tasks) => tasks,
+                    Err(e) => {
+                        eprintln!(
+                            "agentdeck watchdog: failed to recheck tasks for {thread_id}: {e:#}"
+                        );
+                        continue;
+                    }
+                };
                 let still_eligible = thread_state::read(paths, Some(t3_root), &thread_id)
                     .ok()
                     .flatten()

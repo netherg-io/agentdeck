@@ -1009,74 +1009,104 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                 TMsg::AddProject(p) => {
                     if let Some(f) = state.tasks_ui.adding.as_mut() {
                         f.project = Some(p);
+                        f.error = None;
                     }
                     Task::none()
                 }
                 TMsg::AddProjectFallback(s) => {
                     if let Some(f) = state.tasks_ui.adding.as_mut() {
                         f.project_fallback = s;
+                        f.error = None;
                     }
                     Task::none()
                 }
                 TMsg::AddTitle(s) => {
                     if let Some(f) = state.tasks_ui.adding.as_mut() {
                         f.title = s;
+                        f.error = None;
                     }
                     Task::none()
                 }
                 TMsg::AddPr(s) => {
                     if let Some(f) = state.tasks_ui.adding.as_mut() {
                         f.pr = s;
+                        f.error = None;
                     }
                     Task::none()
                 }
                 TMsg::AddBody(s) => {
                     if let Some(f) = state.tasks_ui.adding.as_mut() {
                         f.body = s;
+                        f.error = None;
                     }
                     Task::none()
                 }
                 TMsg::SubmitAdd => {
-                    let Some(form) = state.tasks_ui.adding.take() else {
+                    let Some(form) = state.tasks_ui.adding.as_mut() else {
                         return Task::none();
                     };
+                    if form.saving {
+                        return Task::none();
+                    }
                     let project = form
                         .project
                         .as_ref()
                         .map(|p| p.id.clone())
                         .unwrap_or_else(|| form.project_fallback.trim().to_string());
                     if form.title.trim().is_empty() || project.is_empty() {
-                        state.tasks_ui.adding = Some(form);
                         return Task::none();
                     }
-                    match state.paths.clone() {
-                        Some(paths) => Task::perform(
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    let t3_root = agentdeck_core::t3::t3_root().ok();
-                                    agentdeck_core::tasks::add(
-                                        &paths,
-                                        t3_root.as_deref(),
-                                        agentdeck_core::tasks::NewTask {
-                                            title: form.title,
-                                            project: Some(project),
-                                            pr: form.pr,
-                                            body: form.body,
-                                            ..Default::default()
-                                        },
-                                    )
-                                    .map(|_| ())
-                                    .map_err(|e| format!("{e:#}"))
-                                })
-                                .await
-                                .map_err(|e| e.to_string())
-                                .and_then(|r| r)
-                            },
-                            Message::CoordDone,
-                        ),
-                        None => Task::none(),
-                    }
+                    let Some(paths) = state.paths.clone() else {
+                        return Task::none();
+                    };
+                    let title = form.title.clone();
+                    let pr = form.pr.clone();
+                    let body = form.body.clone();
+                    form.error = None;
+                    form.saving = true;
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let t3_root = agentdeck_core::t3::t3_root().ok();
+                                agentdeck_core::tasks::add(
+                                    &paths,
+                                    t3_root.as_deref(),
+                                    agentdeck_core::tasks::NewTask {
+                                        title,
+                                        project: Some(project),
+                                        pr,
+                                        body,
+                                        ..Default::default()
+                                    },
+                                )
+                                .map(|_| ())
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        |r| Message::Tasks(TMsg::AddDone(r)),
+                    )
                 }
+                TMsg::AddDone(result) => match result {
+                    Ok(()) => {
+                        state.tasks_ui.adding = None;
+                        match state.paths.clone() {
+                            Some(paths) => load_data(paths),
+                            None => Task::none(),
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(f) = state.tasks_ui.adding.as_mut() {
+                            f.saving = false;
+                            f.error = Some(error);
+                        } else {
+                            state.toast(error, true);
+                        }
+                        Task::none()
+                    }
+                },
                 TMsg::CloseTask { id, reject } => {
                     let note = std::mem::take(&mut state.tasks_ui.close_note);
                     state.tasks_ui.expanded_task = None;

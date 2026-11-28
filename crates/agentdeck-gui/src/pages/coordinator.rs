@@ -38,6 +38,8 @@ pub struct AddTaskForm {
     pub title: String,
     pub pr: String,
     pub body: String,
+    pub error: Option<String>,
+    pub saving: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +68,7 @@ pub enum Msg {
     AddPr(String),
     AddBody(String),
     SubmitAdd,
+    AddDone(Result<(), String>),
     CloseTask { id: u64, reject: bool },
     ReturnTask(u64),
     ReturnAllOpen(String),
@@ -679,7 +682,13 @@ fn add_task_card<'a>(form: &'a AddTaskForm, choices: &[ProjectChoice]) -> Elemen
             .size(12)
             .padding([5, 10]),
     );
-    let can_save = !form.title.trim().is_empty()
+    if let Some(err) = form.error.as_deref() {
+        col = col.push(st::caption(err).style(|t| iced::widget::text::Style {
+            color: Some(st::colors(t).danger),
+        }));
+    }
+    let can_save = !form.saving
+        && !form.title.trim().is_empty()
         && (form.project.is_some() || !form.project_fallback.trim().is_empty());
     let mut save_btn = st::btn(st::Btn::Primary, fl!(loader(), "tasks-form-save"));
     if can_save {
@@ -700,12 +709,12 @@ fn needs_attention(c: &CoordRow) -> bool {
     if c.deleted {
         return false;
     }
-    let pending_mandate = c
+    let actionable_mandate = c
         .state
         .mandate
         .as_ref()
-        .is_some_and(|m| !m.owner_granted && !matches!(c.state.phase, RunPhase::Completed));
-    pending_mandate || c.state.open_inbox_count() > 0
+        .is_some_and(|m| m.owner_granted || !matches!(c.state.phase, RunPhase::Completed));
+    actionable_mandate || c.state.open_inbox_count() > 0
 }
 
 pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
@@ -732,6 +741,9 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
     let mut shown_closed_ids: BTreeSet<u64> = BTreeSet::new();
 
     for c in &data.coordinators {
+        if c.deleted {
+            continue;
+        }
         let tlist = tasks_by_thread
             .get(c.thread.as_str())
             .cloned()
@@ -740,9 +752,6 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
             if needs_attention(c) {
                 attention_threads.push(c);
             }
-            continue;
-        }
-        if c.deleted {
             continue;
         }
         let has_open = tlist.iter().any(|t| t.is_open());
@@ -770,6 +779,8 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
                 .entry(pid)
                 .or_default()
                 .push((c, tlist));
+        } else if needs_attention(c) {
+            attention_threads.push(c);
         }
     }
 

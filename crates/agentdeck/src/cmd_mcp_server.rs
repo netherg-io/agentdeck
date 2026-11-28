@@ -376,6 +376,30 @@ fn thread_arg(args: &Value) -> anyhow::Result<String> {
         })
 }
 
+/// Resolve a thread ID for mutating task tools: when this MCP session is bound
+/// to `T3CODE_THREAD_ID`, reject any explicit `thread` that differs from it.
+fn write_thread_arg(args: &Value) -> anyhow::Result<String> {
+    if let (Some(req), Some(own)) = (str_arg(args, "thread"), session_thread())
+        && req != own
+    {
+        anyhow::bail!("cannot mutate tasks for thread {req:?} from session thread {own:?}");
+    }
+    thread_arg(args)
+}
+
+/// Optional variant of `write_thread_arg` for task mutations where an unbound
+/// session may omit `thread`.
+fn optional_write_thread_arg(args: &Value) -> anyhow::Result<Option<String>> {
+    let explicit = str_arg(args, "thread");
+    let own = session_thread();
+    if let (Some(req), Some(own_tid)) = (explicit, &own)
+        && req != own_tid
+    {
+        anyhow::bail!("cannot mutate tasks for thread {req:?} from session thread {own_tid:?}");
+    }
+    Ok(explicit.map(str::to_string).or(own))
+}
+
 /// Resolve `(current_instance, current_model)` for pool hysteresis/proactive rotation:
 /// explicit `current_model` wins, else prefer the thread's observed model whenever the
 /// observed instance matches `current_instance`, else fall back to the first pool entry.
@@ -771,11 +795,9 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let tid = if in_checklist {
-                Some(thread_arg(args)?)
+                Some(write_thread_arg(args)?)
             } else {
-                str_arg(args, "thread")
-                    .map(str::to_string)
-                    .or_else(session_thread)
+                optional_write_thread_arg(args)?
             };
             let mut new: tasks::NewTask = serde_json::from_value(args.clone())?;
             // Resolve project from session thread when omitted, but only assign
@@ -802,7 +824,7 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             }))
         }
         "task_claim" => {
-            let tid = thread_arg(args)?;
+            let tid = write_thread_arg(args)?;
             let t3 = agentdeck_core::t3::t3_root().ok();
             let ids_val = args
                 .get("ids")
@@ -810,12 +832,11 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             let ids = tasks::parse_task_ids(ids_val)?;
             let status = str_arg(args, "status");
             let steal = args.get("steal").and_then(Value::as_bool).unwrap_or(false);
-            let (claimed, report) = tasks::claim(paths, t3.as_deref(), &tid, &ids, status, steal)?;
+            let (claimed, report, (done, total)) =
+                tasks::claim(paths, t3.as_deref(), &tid, &ids, status, steal)?;
             if let Some(r) = report {
                 crate::sync_watch::notify_send("Координатор".into(), r.text());
             }
-            let store = tasks::load(paths, t3.as_deref())?;
-            let (done, total) = tasks::thread_progress(&store.tasks, &tid);
             let refs: Vec<String> = claimed.iter().map(tasks::Task::code).collect();
             Ok(json!({
                 "thread": tid,
@@ -825,14 +846,14 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             }))
         }
         "task_return" => {
-            let tid = thread_arg(args)?;
+            let tid = write_thread_arg(args)?;
             let t3 = agentdeck_core::t3::t3_root().ok();
             let ids_val = args
                 .get("ids")
                 .ok_or_else(|| anyhow::anyhow!("ids is required"))?;
             let ids = tasks::parse_task_ids(ids_val)?;
             let note = str_arg(args, "note");
-            let (returned, report) = tasks::return_to_backlog(
+            let (returned, report, (done, total)) = tasks::return_to_backlog(
                 paths,
                 t3.as_deref(),
                 tasks::Actor::Agent {
@@ -844,8 +865,6 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             if let Some(r) = report {
                 crate::sync_watch::notify_send("Координатор".into(), r.text());
             }
-            let store = tasks::load(paths, t3.as_deref())?;
-            let (done, total) = tasks::thread_progress(&store.tasks, &tid);
             let refs: Vec<String> = returned.iter().map(tasks::Task::code).collect();
             Ok(json!({
                 "thread": tid,
@@ -862,9 +881,7 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             let id = tasks::parse_task_id(id_val)?;
             let mut patch: tasks::TaskPatch = serde_json::from_value(args.clone())?;
             patch.owner_close = None; // MCP agents cannot forge owner_close
-            let tid = str_arg(args, "thread")
-                .map(str::to_string)
-                .or_else(session_thread);
+            let tid = optional_write_thread_arg(args)?;
             let (t, report) = tasks::update(
                 paths,
                 t3.as_deref(),

@@ -532,18 +532,7 @@ pub fn apply_state_update(
     {
         anyhow::bail!("sleep_until {s:?} is not RFC3339 (YYYY-MM-DDTHH:MM:SSZ)");
     }
-    if update.phase == Some(RunPhase::Completed) {
-        let open = crate::tasks::open_tasks_for_thread(paths, t3_root, id)?;
-        if !open.is_empty() {
-            let refs: Vec<String> = open.iter().map(|t| t.code()).collect();
-            anyhow::bail!(
-                "cannot set phase=completed while open tasks remain in this checklist ({}); \
-                 close each with task_update (close/done/reject) or return it to the backlog with task_return",
-                refs.join(", ")
-            );
-        }
-    }
-    mutate(paths, t3_root, id, |data, now| {
+    let apply = |data: &mut ThreadState, now: &str| -> anyhow::Result<()> {
         if let Some(s) = update.state {
             data.state = s.to_string();
             // Fresh snapshot: it reflects all checklist movement so far.
@@ -586,7 +575,25 @@ pub fn apply_state_update(
             }
         }
         Ok(())
-    })
+    };
+    if update.phase == Some(RunPhase::Completed) {
+        // Hold the task-store lock across the emptiness check and phase commit
+        // (lock order: store_lock -> thread_lock) so a concurrent claim/add
+        // cannot land an open task before Completed is saved.
+        crate::tasks::with_store_lock_and_open_tasks(paths, t3_root, id, |open| {
+            if !open.is_empty() {
+                let refs: Vec<String> = open.iter().map(|t| t.code()).collect();
+                anyhow::bail!(
+                    "cannot set phase=completed while open tasks remain in this checklist ({}); \
+                     close each with task_update (close/done/reject) or return it to the backlog with task_return",
+                    refs.join(", ")
+                );
+            }
+            mutate_locked_store(paths, t3_root, id, apply)
+        })
+    } else {
+        mutate(paths, t3_root, id, apply)
+    }
 }
 
 /// Owner Grant sealed under the per-thread lock: requires an existing mandate
@@ -649,6 +656,7 @@ pub fn transition_phase_if(
     new_phase: RunPhase,
     new_sleep_until: Option<Option<String>>,
 ) -> anyhow::Result<Option<ThreadState>> {
+    crate::tasks::ensure_migrated(paths, None)?;
     let (path, _guard) = thread_lock(paths, thread_id)?;
     let mut data = load_or_seed(paths, None, thread_id)?;
     if data.phase != expected_phase || data.sleep_until.as_deref() != expected_sleep_until {
@@ -887,11 +895,29 @@ fn load_or_seed(paths: &Paths, t3_root: Option<&Path>, id: &str) -> anyhow::Resu
     }
 }
 
-/// Load this thread's state (or seed it from a forked-from ancestor), apply
-/// `f`, stamp it and save atomically. Serialized by an exclusive flock on
-/// `<thread_id>.lock` (same pattern as `backlog::locked`), so concurrent
-/// writers never lose decisions, Inbox entries or checklist updates.
-fn mutate(
+/// Remove the legacy `checklist` array from `threads/<id>.json` under the
+/// per-thread lock without touching any other field. Safe to repeat.
+pub(crate) fn strip_legacy_checklist(paths: &Paths, id: &str) -> anyhow::Result<()> {
+    let (path, _guard) = thread_lock(paths, id)?;
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut val: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if val
+        .as_object_mut()
+        .and_then(|o| o.remove("checklist"))
+        .is_some()
+    {
+        crate::tasks::save_json(&path, &val)?;
+    }
+    Ok(())
+}
+
+/// Inner `mutate` for callers that already ensured migration (and may hold
+/// `store_lock`). Lock order is strictly `store_lock` -> `thread_lock`.
+fn mutate_locked_store(
     paths: &Paths,
     t3_root: Option<&Path>,
     id: &str,
@@ -904,6 +930,19 @@ fn mutate(
     data.updated = now;
     crate::tasks::save_json(&path, &data)?;
     Ok(data)
+}
+
+/// Load this thread's state (or seed it from a forked-from ancestor), apply
+/// `f`, stamp it and save atomically. Runs one-time legacy checklist migration
+/// first so a typed rewrite can never discard unmigrated checklists.
+fn mutate(
+    paths: &Paths,
+    t3_root: Option<&Path>,
+    id: &str,
+    f: impl FnOnce(&mut ThreadState, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<ThreadState> {
+    crate::tasks::ensure_migrated(paths, t3_root)?;
+    mutate_locked_store(paths, t3_root, id, f)
 }
 
 /// Every thread with saved state, newest update first (for the GUI and applet).
@@ -1964,6 +2003,38 @@ mod tests {
         });
         let lines = fs::read_to_string(paths.state_dir.join("coordinator/reports.jsonl")).unwrap();
         assert_eq!(lines.lines().count(), 80);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn state_write_migrates_legacy_checklist_before_rewriting() {
+        let (dir, paths) = fx("migrate-before-write");
+        let th_dir = paths.state_dir.join("threads");
+        fs::create_dir_all(&th_dir).unwrap();
+        fs::write(
+            th_dir.join("t-legacy.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "state": "Goal: old",
+                "updated": "2026-11-28T00:00:00Z",
+                "decisions": [],
+                "project": "blockfield",
+                "checklist": [
+                    { "id": "c1", "title": "Must not be lost", "status": "running", "note": "wip" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // First post-upgrade action is a normal state_write.
+        write(&paths, None, "t-legacy", Some("Goal: updated"), None).unwrap();
+
+        let store = crate::tasks::load(&paths, None).unwrap();
+        assert_eq!(store.tasks.len(), 1);
+        assert_eq!(store.tasks[0].title, "Must not be lost");
+        assert_eq!(store.tasks[0].owner_thread.as_deref(), Some("t-legacy"));
+        assert_eq!(store.tasks[0].status, "running");
+
         let _ = fs::remove_dir_all(dir);
     }
 }

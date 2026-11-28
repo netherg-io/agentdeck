@@ -1329,3 +1329,129 @@ fn approver_gui_saves_and_preserves_telegram_credentials() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keeps_draft() {
+    let _env = lock_env();
+    let dir = std::env::temp_dir().join(format!(
+        "agentdeck-gui-tasks-attention-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    unsafe {
+        std::env::set_var("HOME", dir.join("home"));
+        std::env::set_var("AGENTDECK_T3_DIR", dir.join("t3"));
+        std::env::set_var("AGENTDECK_PROC_DIR", dir.join("proc"));
+        std::env::set_var("XDG_STATE_HOME", dir.join("xdg"));
+    }
+    let paths = Paths::new(dir.join("config"), dir.join("state"));
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::create_dir_all(&paths.state_dir).unwrap();
+    std::fs::write(
+        paths.config_dir.join("instances.toml"),
+        "version = 1\n\n[plugins]\ncoordinator = true\n",
+    )
+    .unwrap();
+    agentdeck_gui::i18n::set_language("en");
+
+    // Thread 1: taskless thread with an already-granted mandate -> Revoke must remain reachable.
+    thread_state::apply_update(
+        &paths,
+        None,
+        "t-granted",
+        Some("Goal: granted taskless"),
+        None,
+        Some(RunPhase::Running),
+        Some(RunMandate {
+            project: "blockfield".into(),
+            ..Default::default()
+        }),
+        None,
+        false,
+    )
+    .unwrap();
+    thread_state::grant_mandate_if_matches(
+        &paths,
+        "t-granted",
+        &RunMandate {
+            project: "blockfield".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Thread 2: all tasks closed, plus an open Owner Inbox item -> visible even with Completed off.
+    thread_state::write(&paths, None, "t-closed-inbox", Some("Goal: closed"), None).unwrap();
+    let (t, _) = tasks::add(
+        &paths,
+        None,
+        NewTask {
+            title: "Finished task".into(),
+            project: Some("blockfield".into()),
+            owner_thread: Some("t-closed-inbox".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tasks::update(
+        &paths,
+        None,
+        t.id,
+        tasks::Actor::Owner,
+        tasks::TaskPatch {
+            owner_close: Some("done".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    thread_state::inbox_add(
+        &paths,
+        None,
+        "t-closed-inbox",
+        NewInboxItem {
+            id: None,
+            title: "Need owner review".into(),
+            reason: "decision required".into(),
+            action: "approve".into(),
+            blocked_items: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let data = agentdeck_gui::data::load(&paths);
+    let mut state = app::State::for_tests(paths.clone(), data);
+    let _ = app::update(&mut state, Message::SelectPage(Page::Coordinator));
+    agentdeck_gui::i18n::set_language("en");
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        ui.find("Revoke mandate")
+            .expect("granted taskless thread must stay revocable");
+        ui.find("Need owner review")
+            .expect("open inbox on all-closed thread must stay visible");
+    }
+
+    // Add form preserves user input and displays error inline when save fails.
+    let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::OpenAdd));
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::AddProjectFallback("unknown-proj".into())),
+    );
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::AddTitle("Draft title".into())),
+    );
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::AddDone(Err("unknown project".into()))),
+    );
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        ui.find("Draft title")
+            .expect("form stays open with preserved draft title");
+        ui.find("unknown project")
+            .expect("inline form error rendered");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -400,6 +401,9 @@ fn refresh_project_names(store: &mut TaskStore, t3_root: Option<&Path>) {
     for task in &mut store.tasks {
         if let Some(title) = map.get(task.project_id.as_str()) {
             task.project_name = (*title).to_string();
+        } else if let Some(p) = match_t3_project(&projects, &task.project_id) {
+            task.project_id = p.id.clone();
+            task.project_name = p.title.clone();
         }
     }
 }
@@ -549,6 +553,8 @@ pub fn ensure_migrated(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Result<
 }
 
 fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> anyhow::Result<()> {
+    let t3_projects = t3::try_list_projects(t3_root)?;
+
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -559,7 +565,6 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
     copy_dir_files(&legacy_backlog_dir, &backup.join("backlog"))?;
     copy_dir_files(&threads_dir, &backup.join("threads"))?;
 
-    let t3_projects = t3::list_projects(t3_root);
     let resolve_slug = |slug: &str| -> (String, String) {
         if let Some(p) = match_t3_project(&t3_projects, slug) {
             (p.id.clone(), p.title.clone())
@@ -594,12 +599,10 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
 
     for (idx, slug) in legacy_slugs.iter().enumerate() {
         let p = legacy_backlog_dir.join(format!("{slug}.json"));
-        let Ok(bytes) = fs::read(&p) else {
-            continue;
-        };
-        let Ok(mut b) = serde_json::from_slice::<LegacyBacklog>(&bytes) else {
-            continue;
-        };
+        let bytes =
+            fs::read(&p).with_context(|| format!("reading legacy backlog {}", p.display()))?;
+        let mut b = serde_json::from_slice::<LegacyBacklog>(&bytes)
+            .with_context(|| format!("decoding legacy backlog {}", p.display()))?;
         b.items.sort_by_key(|i| i.id);
         let (project_id, project_name) = resolve_slug(slug);
         for item in b.items {
@@ -696,7 +699,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
     let tids: Vec<String> = thread_entries.iter().map(|t| t.0.clone()).collect();
     let metas = t3::threads_meta(t3_root, &tids);
 
-    for (tid, path, mut val, _) in thread_entries {
+    let mut threads_to_strip: Vec<String> = Vec::new();
+    for (tid, _path, mut val, _) in thread_entries {
         let checklist_val = val.as_object_mut().and_then(|o| o.remove("checklist"));
         let items: Vec<LegacyChecklistItem> = checklist_val
             .and_then(|v| serde_json::from_value(v).ok())
@@ -853,12 +857,33 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
             }
         }
 
-        // Persist thread JSON without the legacy `checklist` array.
-        save_json(&path, &val)?;
+        threads_to_strip.push(tid);
     }
 
+    // Commit tasks.json BEFORE removing legacy checklists from thread files so
+    // any failure leaves all legacy inputs intact for retry.
     save_json(target_path, &store)?;
+
+    for tid in threads_to_strip {
+        let _ = thread_state::strip_legacy_checklist(paths, &tid);
+    }
     Ok(())
+}
+
+/// Read-only snapshot of the unified task store for UI polling: never runs
+/// migration or reconciliation and never writes to disk.
+pub fn load_readonly(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Result<TaskStore> {
+    let path = store_file(paths);
+    if !path.exists() {
+        return Ok(TaskStore {
+            version: 1,
+            next_id: 1,
+            tasks: Vec::new(),
+        });
+    }
+    let mut store = load_raw(&path)?;
+    refresh_project_names(&mut store, t3_root);
+    Ok(store)
 }
 
 /// Load the unified task store (running one-time migration if needed).
@@ -924,8 +949,28 @@ pub fn reconcile_dead_threads(paths: &Paths, t3_root: Option<&Path>) -> anyhow::
 
 /// Reconcile dead threads, then load the store with refreshed T3 project names.
 pub fn load_and_reconcile(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Result<TaskStore> {
-    let _ = reconcile_dead_threads(paths, t3_root);
+    reconcile_dead_threads(paths, t3_root)?;
     load(paths, t3_root)
+}
+
+/// Run `f` with the open tasks of `thread_id` while holding the task-store lock,
+/// serializing completion checks against concurrent `claim` / `add` mutations.
+/// Lock order is strictly `store_lock` -> `thread_lock`.
+pub(crate) fn with_store_lock_and_open_tasks<T>(
+    paths: &Paths,
+    t3_root: Option<&Path>,
+    thread_id: &str,
+    f: impl FnOnce(Vec<Task>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    reconcile_dead_threads(paths, t3_root)?;
+    let (path, _guard) = store_lock(paths)?;
+    let store = load_raw(&path)?;
+    let open = store
+        .tasks
+        .into_iter()
+        .filter(|t| t.is_open() && t.owner_thread.as_deref() == Some(thread_id))
+        .collect();
+    f(open)
 }
 
 /// `(done, total)` over all tasks associated with `thread_id`.
@@ -1086,7 +1131,13 @@ pub fn add(
     Ok((task, report))
 }
 
+/// Result of a batch task mutation (`claim` / `return_to_backlog`):
+/// `(affected_tasks, optional_report, (done, total))` computed from the committed snapshot.
+pub type BatchMutation = (Vec<Task>, Option<Report>, (usize, usize));
+
 /// Claim one or more open tasks into `thread_id`'s checklist.
+/// Returns `(claimed_tasks, optional_report, (done, total))` where `(done, total)`
+/// is computed from the committed snapshot.
 pub fn claim(
     paths: &Paths,
     t3_root: Option<&Path>,
@@ -1094,13 +1145,13 @@ pub fn claim(
     ids: &[u64],
     status: Option<&str>,
     steal: bool,
-) -> anyhow::Result<(Vec<Task>, Option<Report>)> {
+) -> anyhow::Result<BatchMutation> {
     if ids.is_empty() {
         anyhow::bail!("ids must not be empty");
     }
     let target_status = status.unwrap_or("todo");
     validate_active_status(target_status)?;
-    let _ = reconcile_dead_threads(paths, t3_root);
+    reconcile_dead_threads(paths, t3_root)?;
     let (path, _guard) = store_lock(paths)?;
     let mut store = load_raw(&path)?;
     // Validate all IDs before mutating any.
@@ -1142,6 +1193,8 @@ pub fn claim(
     let now = utc_now();
     let mut claimed = Vec::with_capacity(ids.len());
     let mut changes = Vec::new();
+    let mut moved_from: BTreeSet<String> = BTreeSet::new();
+    let mut target_changed = false;
     for &id in ids {
         let t = store
             .tasks
@@ -1149,18 +1202,21 @@ pub fn claim(
             .find(|t| t.id == id)
             .expect("validated above");
         let prev_status = t.status.clone();
-        if let Some(other) = t.owner_thread.as_deref()
-            && other != thread_id
-        {
-            t.history.push(Decision {
-                at: now.clone(),
-                text: format!("Claimed from thread {other} by {thread_id}"),
-            });
+        if t.owner_thread.as_deref() != Some(thread_id) {
+            target_changed = true;
+            if let Some(other) = t.owner_thread.as_deref() {
+                moved_from.insert(other.to_string());
+                t.history.push(Decision {
+                    at: now.clone(),
+                    text: format!("Claimed from thread {other} by {thread_id}"),
+                });
+            }
         }
         t.owner_thread = Some(thread_id.to_string());
         t.status = target_status.to_string();
         t.updated = now.clone();
         if prev_status != t.status {
+            target_changed = true;
             changes.push(Change {
                 title: format!("{} {}", t.code(), t.title),
                 from: prev_status,
@@ -1169,22 +1225,35 @@ pub fn claim(
         }
         claimed.push(t.clone());
     }
+    let progress = thread_progress(&store.tasks, thread_id);
     save_json(&path, &store)?;
     drop(_guard);
 
-    let report = emit_report(paths, t3_root, thread_id, &store, changes);
-    Ok((claimed, report))
+    for other in moved_from {
+        let _ = thread_state::bump_checklist_updates(paths, t3_root, &other);
+    }
+    let report = if !changes.is_empty() {
+        emit_report(paths, t3_root, thread_id, &store, changes)
+    } else {
+        if target_changed {
+            let _ = thread_state::bump_checklist_updates(paths, t3_root, thread_id);
+        }
+        None
+    };
+    Ok((claimed, report, progress))
 }
 
 /// Return one or more open tasks from a checklist back to the backlog.
 /// When `actor` is `Actor::Agent { thread_id: Some(tid) }`, tasks must belong to `tid`.
+/// Returns `(returned_tasks, optional_report, (done, total))` where `(done, total)`
+/// is computed from the committed snapshot for the actor's thread (or `(0, 0)` for Owner).
 pub fn return_to_backlog(
     paths: &Paths,
     t3_root: Option<&Path>,
     actor: Actor,
     ids: &[u64],
     note: Option<&str>,
-) -> anyhow::Result<(Vec<Task>, Option<Report>)> {
+) -> anyhow::Result<BatchMutation> {
     if ids.is_empty() {
         anyhow::bail!("ids must not be empty");
     }
@@ -1241,6 +1310,12 @@ pub fn return_to_backlog(
         });
         returned.push(t.clone());
     }
+    let progress = match actor {
+        Actor::Agent {
+            thread_id: Some(ref tid),
+        } => thread_progress(&store.tasks, tid),
+        _ => (0, 0),
+    };
     save_json(&path, &store)?;
     drop(_guard);
 
@@ -1250,7 +1325,7 @@ pub fn return_to_backlog(
             last_report = Some(r);
         }
     }
-    Ok((returned, last_report))
+    Ok((returned, last_report, progress))
 }
 
 /// Return every open task in `thread_id`'s checklist back to the backlog (owner action).
@@ -1260,17 +1335,45 @@ pub fn return_all_open_for_thread(
     thread_id: &str,
     note: Option<&str>,
 ) -> anyhow::Result<Vec<Task>> {
-    let store = load(paths, t3_root)?;
-    let ids: Vec<u64> = store
-        .tasks
-        .iter()
-        .filter(|t| t.is_open() && t.owner_thread.as_deref() == Some(thread_id))
-        .map(|t| t.id)
-        .collect();
-    if ids.is_empty() {
-        return Ok(Vec::new());
+    if let Some(n) = note {
+        check_text(n)?;
     }
-    Ok(return_to_backlog(paths, t3_root, Actor::Owner, &ids, note)?.0)
+    ensure_migrated(paths, t3_root)?;
+    let (path, _guard) = store_lock(paths)?;
+    let mut store = load_raw(&path)?;
+    let now = utc_now();
+    let line = match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("Returned to backlog: {n}"),
+        None => "Returned to backlog".into(),
+    };
+    let mut returned = Vec::new();
+    let mut changes = Vec::new();
+    for t in &mut store.tasks {
+        if t.is_open() && t.owner_thread.as_deref() == Some(thread_id) {
+            let prev_status = t.status.clone();
+            t.owner_thread = None;
+            t.status = "backlog".into();
+            t.updated = now.clone();
+            t.history.push(Decision {
+                at: now.clone(),
+                text: line.clone(),
+            });
+            changes.push(Change {
+                title: format!("{} {}", t.code(), t.title),
+                from: prev_status,
+                to: "backlog".into(),
+            });
+            returned.push(t.clone());
+        }
+    }
+    if returned.is_empty() {
+        return Ok(returned);
+    }
+    save_json(&path, &store)?;
+    drop(_guard);
+
+    let _ = emit_report(paths, t3_root, thread_id, &store, changes);
+    Ok(returned)
 }
 
 /// Update fields, checklist status, project, or close/reopen one task.
@@ -1345,6 +1448,15 @@ pub fn update(
         anyhow::bail!(
             "T-{id} belongs to thread {owner}, not {tid}; claim with steal: true or return it first"
         );
+    }
+
+    if (patch.close.is_some()
+        || patch.reject.is_some()
+        || patch.done.is_some()
+        || patch.owner_close.is_some())
+        && t.is_closed()
+    {
+        anyhow::bail!("T-{id} is already closed; reopen it first");
     }
 
     if patch.status.is_some() {
@@ -1612,11 +1724,12 @@ mod tests {
         );
 
         // Claim into checklist.
-        let (claimed, rep) =
+        let (claimed, rep, prog) =
             claim(&paths, Some(&t3), "t-live", &[1], Some("running"), false).unwrap();
         assert_eq!(claimed[0].owner_thread.as_deref(), Some("t-live"));
         assert_eq!(claimed[0].status, "running");
         assert!(rep.is_some());
+        assert_eq!(prog, (0, 1));
 
         // Another thread cannot claim without steal: true.
         assert!(claim(&paths, Some(&t3), "t-other", &[1], None, false).is_err());
@@ -1655,7 +1768,7 @@ mod tests {
         assert!(err_done.contains("evidence"), "{err_done}");
 
         // Return to backlog.
-        let (ret, _) = return_to_backlog(
+        let (ret, _, prog) = return_to_backlog(
             &paths,
             Some(&t3),
             Actor::Agent {
@@ -1666,6 +1779,7 @@ mod tests {
         )
         .unwrap();
         assert!(ret[0].is_backlog());
+        assert_eq!(prog, (0, 0));
         assert!(ret[0].history.last().unwrap().text.contains("deferred"));
 
         // Claim again and close with PR+SHA, then reopen -> returns to backlog!
@@ -1880,6 +1994,170 @@ mod tests {
         let raw_thread: Value =
             serde_json::from_slice(&fs::read(th_dir.join("t-live.json")).unwrap()).unwrap();
         assert!(raw_thread.get("checklist").is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_already_closed_task_refused_and_preserves_record() {
+        let (dir, paths) = fx("double-close");
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Ship feature".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t-1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (closed, _) = update(
+            &paths,
+            None,
+            t.id,
+            Actor::Agent {
+                thread_id: Some("t-1".into()),
+            },
+            TaskPatch {
+                close: Some(ClosePatch {
+                    pr: "PR #70".into(),
+                    sha: "abcdef1".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(closed.closed.as_ref().unwrap().sha, "abcdef1");
+
+        // Rejecting or re-closing without reopening must fail and keep the original PR+SHA.
+        let err = update(
+            &paths,
+            None,
+            t.id,
+            Actor::Owner,
+            TaskPatch {
+                reject: Some("changed mind".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already closed"), "{err}");
+
+        let reloaded = load(&paths, None).unwrap();
+        let saved = reloaded.tasks.iter().find(|x| x.id == t.id).unwrap();
+        assert_eq!(saved.closed.as_ref().unwrap().kind, ClosedKind::Pr);
+        assert_eq!(saved.closed.as_ref().unwrap().sha, "abcdef1");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn steal_same_status_bumps_freshness_on_both_threads() {
+        let (dir, paths) = fx("steal-freshness");
+        thread_state::write(&paths, None, "t-a", Some("Goal: A"), None).unwrap();
+        thread_state::write(&paths, None, "t-b", Some("Goal: B"), None).unwrap();
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Shared item".into(),
+                project: Some("blockfield".into()),
+                owner_thread: Some("t-a".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Reset freshness on both threads after initial add.
+        thread_state::write(&paths, None, "t-a", Some("Goal: A"), None).unwrap();
+        thread_state::write(&paths, None, "t-b", Some("Goal: B"), None).unwrap();
+
+        // Steal from t-a into t-b keeping the same status ("todo").
+        let (_, _, prog) = claim(&paths, None, "t-b", &[t.id], Some("todo"), true).unwrap();
+        assert_eq!(prog, (0, 1));
+        assert_eq!(
+            thread_state::read(&paths, None, "t-a")
+                .unwrap()
+                .unwrap()
+                .data
+                .checklist_updates_since_state,
+            1
+        );
+        assert_eq!(
+            thread_state::read(&paths, None, "t-b")
+                .unwrap()
+                .unwrap()
+                .data
+                .checklist_updates_since_state,
+            1
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migration_fails_on_malformed_backlog_and_load_readonly_never_writes() {
+        let (dir, paths) = fx("malformed-migration");
+        let bl_dir = paths.state_dir.join("coordinator/backlog");
+        let th_dir = paths.state_dir.join("threads");
+        fs::create_dir_all(&bl_dir).unwrap();
+        fs::create_dir_all(&th_dir).unwrap();
+        fs::write(bl_dir.join("broken.json"), b"{not valid json").unwrap();
+        fs::write(
+            th_dir.join("t-1.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "state": "Goal",
+                "updated": "2026-11-28T00:00:00Z",
+                "decisions": [],
+                "checklist": [{ "id": "c1", "title": "Keep me", "status": "todo" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Read-only load must not attempt migration or create tasks.json.
+        let ro = load_readonly(&paths, None).unwrap();
+        assert!(ro.tasks.is_empty());
+        assert!(!store_file(&paths).exists());
+
+        // Real load fails with an error identifying the malformed file and leaves thread intact.
+        let err = load(&paths, None).unwrap_err().to_string();
+        assert!(err.contains("broken.json"), "{err}");
+        assert!(!store_file(&paths).exists());
+        let raw_thread: Value =
+            serde_json::from_slice(&fs::read(th_dir.join("t-1.json")).unwrap()).unwrap();
+        assert!(raw_thread.get("checklist").is_some());
+
+        // Refresh remaps slug-keyed tasks once T3 projects become available.
+        fs::remove_file(bl_dir.join("broken.json")).unwrap();
+        // Corrupt T3 DB must abort migration instead of silently falling back to slugs.
+        let bad_t3 = dir.join("bad-t3");
+        fs::create_dir_all(bad_t3.join("userdata")).unwrap();
+        fs::write(bad_t3.join("userdata/statev2.sqlite"), b"not a sqlite db").unwrap();
+        assert!(load(&paths, Some(&bad_t3)).is_err());
+        assert!(!store_file(&paths).exists());
+
+        let migrated = load(&paths, None).unwrap();
+        assert_eq!(migrated.tasks.len(), 1);
+        let t3 = seed_t3_db(&dir);
+        let (slug_task, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Slug task".into(),
+                project: Some("blockfield".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(slug_task.project_id, "blockfield");
+        let refreshed = load(&paths, Some(&t3)).unwrap();
+        let remapped = refreshed
+            .tasks
+            .iter()
+            .find(|x| x.id == slug_task.id)
+            .unwrap();
+        assert_eq!(remapped.project_id, "p-bf");
+        assert_eq!(remapped.project_name, "blockfield");
 
         let _ = fs::remove_dir_all(dir);
     }
