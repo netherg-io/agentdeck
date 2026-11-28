@@ -1373,6 +1373,7 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
     .unwrap();
     thread_state::grant_mandate_if_matches(
         &paths,
+        None,
         "t-granted",
         &RunMandate {
             project: "blockfield".into(),
@@ -1443,7 +1444,10 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
     );
     let _ = app::update(
         &mut state,
-        Message::Tasks(gcoord::Msg::AddDone(Err("unknown project".into()))),
+        Message::Tasks(gcoord::Msg::AddDone {
+            seq: 1,
+            result: Err("unknown project".into()),
+        }),
     );
     {
         let mut ui = iced_test::simulator(app::view(&state));
@@ -1451,6 +1455,44 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
             .expect("form stays open with preserved draft title");
         ui.find("unknown project")
             .expect("inline form error rendered");
+    }
+
+    // Cancelling form 1 and opening form 2 isolates form 2 from stale form-1 completions.
+    let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::CancelAdd));
+    let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::OpenAdd));
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::AddTitle("Second draft".into())),
+    );
+    let _ = app::update(
+        &mut state,
+        Message::Tasks(gcoord::Msg::AddDone {
+            seq: 1,
+            result: Ok(()),
+        }),
+    );
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        ui.find("Second draft")
+            .expect("stale completion must not close newer form");
+    }
+
+    // Corrupt tasks.json surfaces a distinct error instead of looking like an empty store.
+    std::fs::write(paths.state_dir.join("coordinator/tasks.json"), b"{bad json").unwrap();
+    let corrupt_data = agentdeck_gui::data::load(&paths);
+    assert!(
+        corrupt_data.tasks_error.is_some(),
+        "corrupt tasks.json must set tasks_error"
+    );
+    let mut err_state = app::State::for_tests(paths.clone(), corrupt_data);
+    let _ = app::update(&mut err_state, Message::SelectPage(Page::Coordinator));
+    {
+        let mut ui = iced_test::simulator(app::view(&err_state));
+        assert!(
+            ui.find("No active coordinator runs or open tasks.")
+                .is_err(),
+            "corrupt tasks store must not show empty state"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);

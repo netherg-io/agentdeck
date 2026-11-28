@@ -33,6 +33,7 @@ impl fmt::Display for ProjectChoice {
 
 #[derive(Debug, Clone, Default)]
 pub struct AddTaskForm {
+    pub seq: u64,
     pub project: Option<ProjectChoice>,
     pub project_fallback: String,
     pub title: String,
@@ -51,6 +52,7 @@ pub struct UiState {
     pub expanded_task: Option<u64>,
     pub close_note: String,
     pub adding: Option<AddTaskForm>,
+    pub next_add_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,12 +70,21 @@ pub enum Msg {
     AddPr(String),
     AddBody(String),
     SubmitAdd,
-    AddDone(Result<(), String>),
-    CloseTask { id: u64, reject: bool },
+    AddDone {
+        seq: u64,
+        result: Result<(), String>,
+    },
+    CloseTask {
+        id: u64,
+        reject: bool,
+    },
     ReturnTask(u64),
     ReturnAllOpen(String),
     ReopenTask(u64),
-    MoveProject { id: u64, project: ProjectChoice },
+    MoveProject {
+        id: u64,
+        project: ProjectChoice,
+    },
 }
 
 /// Fluent wraps placeables in bidi isolates; strip them so exact-text
@@ -823,6 +834,14 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
 
     let mut col = column![].spacing(look.gap.max(st::SPACE_S));
 
+    if let Some(err) = data.tasks_error.as_deref() {
+        col = col.push(st::card(st::caption(err).style(|t| {
+            iced::widget::text::Style {
+                color: Some(st::colors(t).danger),
+            }
+        })));
+    }
+
     if let Some(form) = ui.adding.as_ref() {
         col = col.push(add_task_card(form, &choices));
     }
@@ -953,7 +972,7 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
         }
     }
 
-    if !rendered_any && ui.adding.is_none() {
+    if !rendered_any && ui.adding.is_none() && data.tasks_error.is_none() {
         col = col.push(st::card(st::muted(fl!(loader(), "coord-empty"))));
     }
 

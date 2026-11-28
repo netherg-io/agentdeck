@@ -345,7 +345,7 @@ pub fn resolve_project(
     requested: Option<&str>,
     thread_id: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
-    let all_projects = t3::list_projects(t3_root);
+    let all_projects = t3::try_list_projects(t3_root)?;
     let active: Vec<&T3Project> = all_projects.iter().filter(|p| !p.deleted).collect();
 
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {

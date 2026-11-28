@@ -602,10 +602,11 @@ pub fn apply_state_update(
 /// Intake, Running and SleepingForQuota are all grantable.
 pub fn grant_mandate_if_matches(
     paths: &Paths,
+    t3_root: Option<&Path>,
     thread_id: &str,
     expected: &RunMandate,
 ) -> anyhow::Result<ThreadState> {
-    mutate(paths, None, thread_id, |data, _| {
+    mutate(paths, t3_root, thread_id, |data, _| {
         let m = data
             .mandate
             .as_mut()
@@ -632,8 +633,12 @@ pub fn grant_mandate_if_matches(
 
 /// Owner Revoke under the per-thread lock: clears ONLY `owner_granted` on the
 /// existing mandate without replacing scope.
-pub fn revoke_mandate(paths: &Paths, thread_id: &str) -> anyhow::Result<ThreadState> {
-    mutate(paths, None, thread_id, |data, _| {
+pub fn revoke_mandate(
+    paths: &Paths,
+    t3_root: Option<&Path>,
+    thread_id: &str,
+) -> anyhow::Result<ThreadState> {
+    mutate(paths, t3_root, thread_id, |data, _| {
         let m = data
             .mandate
             .as_mut()
@@ -650,15 +655,16 @@ pub fn revoke_mandate(paths: &Paths, thread_id: &str) -> anyhow::Result<ThreadSt
 /// `Completed`/`Intake`) and returns the saved state.
 pub fn transition_phase_if(
     paths: &Paths,
+    t3_root: Option<&Path>,
     thread_id: &str,
     expected_phase: RunPhase,
     expected_sleep_until: Option<&str>,
     new_phase: RunPhase,
     new_sleep_until: Option<Option<String>>,
 ) -> anyhow::Result<Option<ThreadState>> {
-    crate::tasks::ensure_migrated(paths, None)?;
+    crate::tasks::ensure_migrated(paths, t3_root)?;
     let (path, _guard) = thread_lock(paths, thread_id)?;
-    let mut data = load_or_seed(paths, None, thread_id)?;
+    let mut data = load_or_seed(paths, t3_root, thread_id)?;
     if data.phase != expected_phase || data.sleep_until.as_deref() != expected_sleep_until {
         return Ok(None);
     }
@@ -1718,8 +1724,8 @@ mod tests {
         let (dir, paths) = fx("grant");
         write(&paths, None, "t", Some("Goal: x"), None).unwrap();
         // No mandate: both fail.
-        assert!(grant_mandate_if_matches(&paths, "t", &granted_mandate()).is_err());
-        assert!(revoke_mandate(&paths, "t").is_err());
+        assert!(grant_mandate_if_matches(&paths, None, "t", &granted_mandate()).is_err());
+        assert!(revoke_mandate(&paths, None, "t").is_err());
         // Intake is grantable, and only the flag flips.
         set_run_meta(
             &paths,
@@ -1738,7 +1744,7 @@ mod tests {
             owner_granted: false,
             ..granted_mandate()
         };
-        let s = grant_mandate_if_matches(&paths, "t", &shown).unwrap();
+        let s = grant_mandate_if_matches(&paths, None, "t", &shown).unwrap();
         let m = s.mandate.unwrap();
         assert!(m.owner_granted);
         assert_eq!(
@@ -1762,7 +1768,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(grant_mandate_if_matches(&paths, "t", &shown).is_err());
+        assert!(grant_mandate_if_matches(&paths, None, "t", &shown).is_err());
         // Completed runs are never grantable.
         set_run_meta(
             &paths,
@@ -1774,9 +1780,9 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(grant_mandate_if_matches(&paths, "t", &shown).is_err());
+        assert!(grant_mandate_if_matches(&paths, None, "t", &shown).is_err());
         // Revoke clears only the flag.
-        let s = revoke_mandate(&paths, "t").unwrap();
+        let s = revoke_mandate(&paths, None, "t").unwrap();
         let m = s.mandate.unwrap();
         assert!(!m.owner_granted);
         assert_eq!(
@@ -1804,6 +1810,7 @@ mod tests {
         assert!(
             transition_phase_if(
                 &paths,
+                None,
                 "t",
                 RunPhase::Running,
                 Some("2026-11-22T00:00:00Z"),
@@ -1821,6 +1828,7 @@ mod tests {
         assert!(
             transition_phase_if(
                 &paths,
+                None,
                 "t",
                 RunPhase::SleepingForQuota,
                 Some("2026-11-23T00:00:00Z"),
@@ -1833,6 +1841,7 @@ mod tests {
         // Match: flips phase and clears the deadline.
         let s = transition_phase_if(
             &paths,
+            None,
             "t",
             RunPhase::SleepingForQuota,
             Some("2026-11-22T00:00:00Z"),
@@ -1858,6 +1867,7 @@ mod tests {
         assert!(
             transition_phase_if(
                 &paths,
+                None,
                 "t",
                 RunPhase::SleepingForQuota,
                 None,
@@ -2035,6 +2045,67 @@ mod tests {
         assert_eq!(store.tasks[0].owner_thread.as_deref(), Some("t-legacy"));
         assert_eq!(store.tasks[0].status, "running");
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_grant_as_first_action_resolves_legacy_checklist_project_via_t3() {
+        let (dir, paths) = fx("grant-first-migrate");
+        let t3 = dir.join("t3");
+        fs::create_dir_all(t3.join("userdata")).unwrap();
+        let conn = rusqlite::Connection::open(t3.join("userdata/statev2.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace_root TEXT,
+                deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                archived_at TEXT,
+                deleted_at TEXT,
+                payload_json TEXT NOT NULL
+            );
+            INSERT INTO projection_projects VALUES ('p-bf', 'Blockfield', '/tmp/bf', NULL);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('t-owner', 'p-bf', 'Owner run', NULL, NULL, '{}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let th_dir = paths.state_dir.join("threads");
+        fs::create_dir_all(&th_dir).unwrap();
+        let mandate = RunMandate {
+            project: "blockfield".into(),
+            owner_granted: false,
+            ..Default::default()
+        };
+        // Legacy thread has NO optional `project` slug, only T3 DB maps `t-owner` -> `p-bf`.
+        fs::write(
+            th_dir.join("t-owner.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "state": "Goal: grant me",
+                "updated": "2026-11-28T00:00:00Z",
+                "decisions": [],
+                "phase": "intake",
+                "mandate": mandate,
+                "checklist": [
+                    { "id": "c1", "title": "Legacy item without slug", "status": "todo" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let granted = grant_mandate_if_matches(&paths, Some(&t3), "t-owner", &mandate).unwrap();
+        assert!(granted.mandate.unwrap().owner_granted);
+
+        let store = crate::tasks::load(&paths, Some(&t3)).unwrap();
+        assert_eq!(store.tasks.len(), 1);
+        assert_eq!(store.tasks[0].project_id, "p-bf");
+        assert_eq!(store.tasks[0].project_name, "Blockfield");
         let _ = fs::remove_dir_all(dir);
     }
 }

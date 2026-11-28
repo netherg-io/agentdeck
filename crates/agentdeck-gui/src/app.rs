@@ -906,12 +906,20 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Some(paths) => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
+                        let t3_root = agentdeck_core::t3::t3_root().ok();
                         if grant {
                             agentdeck_core::thread_state::grant_mandate_if_matches(
-                                &paths, &thread, &expected,
+                                &paths,
+                                t3_root.as_deref(),
+                                &thread,
+                                &expected,
                             )
                         } else {
-                            agentdeck_core::thread_state::revoke_mandate(&paths, &thread)
+                            agentdeck_core::thread_state::revoke_mandate(
+                                &paths,
+                                t3_root.as_deref(),
+                                &thread,
+                            )
                         }
                         .map(|_| ())
                         .map_err(|e| format!("{e:#}"))
@@ -996,7 +1004,9 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                                 title: p.title.clone(),
                             })
                         });
+                    state.tasks_ui.next_add_seq = state.tasks_ui.next_add_seq.wrapping_add(1);
                     state.tasks_ui.adding = Some(AddTaskForm {
+                        seq: state.tasks_ui.next_add_seq,
                         project: default_proj,
                         ..AddTaskForm::default()
                     });
@@ -1059,6 +1069,7 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                     let Some(paths) = state.paths.clone() else {
                         return Task::none();
                     };
+                    let seq = form.seq;
                     let title = form.title.clone();
                     let pr = form.pr.clone();
                     let body = form.body.clone();
@@ -1086,19 +1097,21 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
                             .map_err(|e| e.to_string())
                             .and_then(|r| r)
                         },
-                        |r| Message::Tasks(TMsg::AddDone(r)),
+                        move |result| Message::Tasks(TMsg::AddDone { seq, result }),
                     )
                 }
-                TMsg::AddDone(result) => match result {
+                TMsg::AddDone { seq, result } => match result {
                     Ok(()) => {
-                        state.tasks_ui.adding = None;
+                        if state.tasks_ui.adding.as_ref().is_some_and(|f| f.seq == seq) {
+                            state.tasks_ui.adding = None;
+                        }
                         match state.paths.clone() {
                             Some(paths) => load_data(paths),
                             None => Task::none(),
                         }
                     }
                     Err(error) => {
-                        if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        if let Some(f) = state.tasks_ui.adding.as_mut().filter(|f| f.seq == seq) {
                             f.saving = false;
                             f.error = Some(error);
                         } else {

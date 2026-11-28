@@ -615,7 +615,8 @@ fn state_write_blocks_cross_thread_phase_mandate_and_revokes_on_complete() {
         false,
     )
     .unwrap();
-    agentdeck_core::thread_state::grant_mandate_if_matches(&paths, "thread-a", &mandate).unwrap();
+    agentdeck_core::thread_state::grant_mandate_if_matches(&paths, None, "thread-a", &mandate)
+        .unwrap();
 
     // Session bound to thread-b cannot mutate phase or mandate on thread-a, but can still read it.
     let replies = session_env(

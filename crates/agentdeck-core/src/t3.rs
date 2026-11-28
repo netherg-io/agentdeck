@@ -805,6 +805,17 @@ pub fn try_list_projects(t3_root: Option<&Path>) -> anyhow::Result<Vec<T3Project
     }
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening T3 database {}", db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projection_projects')",
+            [],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .context("checking T3 projects table")?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare(
             "SELECT project_id, title, workspace_root, deleted_at IS NOT NULL \
@@ -850,6 +861,7 @@ pub fn threads_meta(t3_root: Option<&Path>, ids: &[String]) -> BTreeMap<String, 
     let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return out;
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
     let projects: BTreeMap<String, String> = conn
         .prepare("SELECT project_id, title FROM projection_projects")
         .ok()

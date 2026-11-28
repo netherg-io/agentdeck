@@ -740,6 +740,7 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                 {
                     match thread_state::transition_phase_if(
                         paths,
+                        Some(t3_root),
                         thread_id,
                         state.phase,
                         state.sleep_until.as_deref(),
@@ -801,6 +802,7 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
                         if state.phase == thread_state::RunPhase::SleepingForQuota {
                             match thread_state::transition_phase_if(
                                 paths,
+                                Some(t3_root),
                                 &thread_id,
                                 thread_state::RunPhase::SleepingForQuota,
                                 state.sleep_until.as_deref(),
@@ -1643,7 +1645,7 @@ mod tests {
             false,
         )
         .unwrap();
-        thread_state::grant_mandate_if_matches(&paths, "t-run", &granted_mandate).unwrap();
+        thread_state::grant_mandate_if_matches(&paths, None, "t-run", &granted_mandate).unwrap();
         thread_state::set_run_meta(
             &paths,
             None,
@@ -1721,7 +1723,7 @@ mod tests {
             false,
         )
         .unwrap();
-        thread_state::grant_mandate_if_matches(&paths, "thread-a", &mandate_a).unwrap();
+        thread_state::grant_mandate_if_matches(&paths, None, "thread-a", &mandate_a).unwrap();
 
         // Thread B: Running with wide open mandate, NOT owner_granted.
         thread_state::set_run_meta(
@@ -1867,7 +1869,7 @@ mod tests {
             false,
         )
         .unwrap();
-        thread_state::grant_mandate_if_matches(&paths, "thread-rev", &mandate).unwrap();
+        thread_state::grant_mandate_if_matches(&paths, None, "thread-rev", &mandate).unwrap();
 
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -1916,7 +1918,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        thread_state::revoke_mandate(&paths, "thread-rev").unwrap();
+        thread_state::revoke_mandate(&paths, None, "thread-rev").unwrap();
         let _ = release_tx.send(());
 
         let result = tokio::time::timeout(Duration::from_secs(2), req_task)

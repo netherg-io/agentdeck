@@ -551,13 +551,15 @@ fn grant_mandate(paths: &Paths, thread_id: &str, yes: bool) -> anyhow::Result<()
             anyhow::bail!("aborted: mandate not granted");
         }
     }
-    thread_state::grant_mandate_if_matches(paths, thread_id, &expected)?;
+    let t3_root = agentdeck_core::t3::t3_root().ok();
+    thread_state::grant_mandate_if_matches(paths, t3_root.as_deref(), thread_id, &expected)?;
     println!("granted mandate for {thread_id}");
     Ok(())
 }
 
 fn revoke_mandate(paths: &Paths, thread_id: &str) -> anyhow::Result<()> {
-    thread_state::revoke_mandate(paths, thread_id)?;
+    let t3_root = agentdeck_core::t3::t3_root().ok();
+    thread_state::revoke_mandate(paths, t3_root.as_deref(), thread_id)?;
     println!("revoked mandate for {thread_id}");
     Ok(())
 }

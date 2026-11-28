@@ -183,6 +183,7 @@ fn data() -> Data {
                 ..Task::default()
             },
         ],
+        tasks_error: None,
         t3_projects: Vec::new(),
         reports: Vec::new(),
         processes: vec![

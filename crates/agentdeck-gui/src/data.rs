@@ -97,6 +97,8 @@ pub struct Data {
     pub coordinators: Vec<CoordRow>,
     /// Unified tasks across all projects (open backlog, checklists, and closed).
     pub tasks: Vec<agentdeck_core::tasks::Task>,
+    /// Failure while reading `coordinator/tasks.json` (kept distinct from an empty store).
+    pub tasks_error: Option<String>,
     /// Active T3 projects (for project selectors and new-task form).
     pub t3_projects: Vec<agentdeck_core::t3::T3Project>,
     /// Newest progress reports first.
@@ -226,9 +228,10 @@ pub fn load(paths: &Paths) -> Data {
     data.auto_apply = agentdeck_core::sync::auto_apply_enabled(paths);
     if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
         let root = t3::t3_root().ok();
-        let store =
-            agentdeck_core::tasks::load_readonly(paths, root.as_deref()).unwrap_or_default();
-        data.tasks = store.tasks;
+        match agentdeck_core::tasks::load_readonly(paths, root.as_deref()) {
+            Ok(store) => data.tasks = store.tasks,
+            Err(e) => data.tasks_error = Some(format!("tasks: {e:#}")),
+        }
         data.t3_projects = t3::list_projects(root.as_deref())
             .into_iter()
             .filter(|p| !p.deleted)
