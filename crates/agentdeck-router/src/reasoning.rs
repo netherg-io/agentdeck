@@ -22,6 +22,10 @@ fn min_effort(model: &str) -> Option<String> {
     family_of(model).and_then(|f| f.min_effort)
 }
 
+fn max_effort(model: &str) -> Option<String> {
+    family_of(model).and_then(|f| f.max_effort)
+}
+
 fn valid_descriptor(d: &Value) -> bool {
     if d.get("id").and_then(Value::as_str).is_none() {
         return false;
@@ -459,6 +463,11 @@ pub fn reasoning_target(
     if floor > difficulty {
         difficulty = floor;
     }
+    if let Some(ceiling) =
+        max_effort(model).and_then(|m| LEVELS.iter().position(|l| *l == m).map(|i| i as i64))
+    {
+        difficulty = difficulty.min(ceiling);
+    }
     // Highest supported level up to the wanted one but not below medium, else the next one above.
     let wanted = difficulty.clamp(1, 3) as usize;
     let mut value = LEVELS[1..=wanted]
@@ -628,6 +637,17 @@ pub fn validate_reasoning(catalog: &Value, target: &Value) -> anyhow::Result<Opt
     {
         return Ok(Some(format!(
             "target.options.{did} {value} is below this model family's minimum {floor}"
+        )));
+    }
+    if let Some(ceiling) = max_effort(model)
+        && let (Some(pos), Some(max)) = (
+            RANK.iter().position(|r| *r == value.as_str()),
+            RANK.iter().position(|r| *r == ceiling),
+        )
+        && pos > max
+    {
+        return Ok(Some(format!(
+            "target.options.{did} {value} is above this model family's maximum {ceiling}"
         )));
     }
     if d.get("type").and_then(Value::as_str) == Some("boolean") {
@@ -873,15 +893,37 @@ mod legacy_suite_tests {
     }
 
     #[test]
-    fn antigravity_thought_level_maps_like_effort() {
+    fn antigravity_thought_level_maps_like_effort_capped_at_high_for_gemini() {
+        let models: Vec<Value> = ["gemini-4-hydrogen", "gemini-4-neon"]
+            .iter()
+            .map(|id| {
+                serde_json::json!({"id": id,
+                "options": [select("thought_level", &["low", "medium", "high", "xhigh"])]})
+            })
+            .collect();
         let c = serde_json::json!({"providers": [{"providerInstanceId": "antigravity",
-            "driverKind": "antigravity", "models": [{"id": "gemini-4-hydrogen",
-            "options": [select("thought_level", &["low", "medium", "high", "xhigh"])]}]}]});
-        for (difficulty, value) in ["medium", "high", "xhigh"].iter().enumerate() {
+            "driverKind": "antigravity", "models": models}]});
+        for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
+            for (difficulty, value) in ["medium", "high", "high", "high"].iter().enumerate() {
+                assert_eq!(
+                    reasoning_target(&c, "antigravity", model, difficulty as i64).unwrap()["options"],
+                    serde_json::json!({"thought_level": value})
+                );
+            }
+            let t = |v: &str| {
+                serde_json::json!({"providerInstanceId": "antigravity",
+                "model": model, "options": {"thought_level": v}})
+            };
+            assert!(validate_reasoning(&c, &t("high")).unwrap().is_none());
+            assert!(
+                validate_reasoning(&c, &t("xhigh"))
+                    .unwrap()
+                    .unwrap()
+                    .contains("maximum high")
+            );
             assert_eq!(
-                reasoning_target(&c, "antigravity", "gemini-4-hydrogen", difficulty as i64)
-                    .unwrap()["options"],
-                serde_json::json!({"thought_level": value})
+                repair_reasoning(&c, &t("xhigh"), &t("high")).unwrap()["options"],
+                serde_json::json!({"thought_level": "high"})
             );
         }
     }

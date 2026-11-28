@@ -108,6 +108,8 @@ pub struct Family {
     pub burn: f64,
     pub profile: Option<String>,
     pub min_effort: Option<String>,
+    /// Highest ordinary effort the router selects or the hook accepts (roster `maxEffort`).
+    pub max_effort: Option<String>,
     pub spend_to_zero: bool,
     pub no_review: bool,
     pub brief_hint: Option<String>,
@@ -132,6 +134,10 @@ fn families() -> Vec<(String, Family)> {
                         .map(str::to_string),
                     min_effort: f
                         .get("minEffort")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    max_effort: f
+                        .get("maxEffort")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     spend_to_zero: f
