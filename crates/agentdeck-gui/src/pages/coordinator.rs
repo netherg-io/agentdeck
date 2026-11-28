@@ -749,6 +749,7 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
     let mut active_by_project: BTreeMap<String, Vec<(&CoordRow, Vec<&Task>)>> = BTreeMap::new();
     let mut completed_by_project: BTreeMap<String, Vec<(&CoordRow, Vec<&Task>)>> = BTreeMap::new();
     let mut project_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut shown_open_ids: BTreeSet<u64> = BTreeSet::new();
     let mut shown_closed_ids: BTreeSet<u64> = BTreeSet::new();
 
     for c in &data.coordinators {
@@ -777,7 +778,9 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
         project_names.entry(pid.clone()).or_insert(pname);
         if has_open {
             for t in &tlist {
-                if t.is_closed() {
+                if t.is_open() {
+                    shown_open_ids.insert(t.id);
+                } else if t.is_closed() {
                     shown_closed_ids.insert(t.id);
                 }
             }
@@ -801,7 +804,7 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
         project_names
             .entry(t.project_id.clone())
             .or_insert_with(|| t.project_name.clone());
-        if t.is_backlog() {
+        if t.is_backlog() || (t.is_open() && !shown_open_ids.contains(&t.id)) {
             backlog_by_project
                 .entry(t.project_id.clone())
                 .or_default()

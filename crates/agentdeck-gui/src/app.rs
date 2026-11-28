@@ -159,6 +159,37 @@ fn load_data(paths: agentdeck_core::Paths) -> Task<Message> {
     )
 }
 
+fn load_initial_data(paths: agentdeck_core::Paths) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let migrate_err = agentdeck_core::Registry::load(&paths)
+                    .ok()
+                    .filter(|r| {
+                        agentdeck_core::plugins::plugin_enabled(
+                            r,
+                            agentdeck_core::plugins::PLUGIN_COORDINATOR,
+                        )
+                    })
+                    .and_then(|_| {
+                        let root = agentdeck_core::t3::t3_root().ok();
+                        agentdeck_core::tasks::ensure_migrated(&paths, root.as_deref())
+                            .err()
+                            .map(|e| format!("tasks: {e:#}"))
+                    });
+                let mut loaded = data::load(&paths);
+                if loaded.tasks_error.is_none() {
+                    loaded.tasks_error = migrate_err;
+                }
+                loaded
+            })
+            .await
+            .unwrap_or_default()
+        },
+        Message::Loaded,
+    )
+}
+
 fn load_drift(paths: &agentdeck_core::Paths) -> Task<Message> {
     let ctx = drift_ctx(paths);
     Task::perform(async move { drift::load(ctx) }, Message::Drift)
@@ -253,7 +284,9 @@ impl State {
             Task::batch([
                 match first {
                     // Drift loads up front too: the sidebar badge needs it.
-                    Some(paths) => Task::batch([load_data(paths.clone()), load_drift(&paths)]),
+                    Some(paths) => {
+                        Task::batch([load_initial_data(paths.clone()), load_drift(&paths)])
+                    }
                     None => Task::none(),
                 },
                 iced::system::theme().map(Message::ThemeMode),

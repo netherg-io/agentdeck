@@ -68,7 +68,8 @@ pub struct Task {
     /// Closing criterion.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub close_when: String,
-    /// Optional linked PR (e.g. `PR #70`, `owner/repo#70`) displayed beside `T-<id>`.
+    /// Optional linked PR (e.g. `PR #70`, `owner/repo#70`) displayed beside
+    /// `T-<id>`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pr: String,
     /// `None` = in project backlog; `Some(tid)` = in thread `tid`'s checklist.
@@ -1273,12 +1274,11 @@ pub fn return_to_backlog(
         let Some(owner) = t.owner_thread.as_deref() else {
             anyhow::bail!("T-{id} is already in the backlog");
         };
-        if let Actor::Agent {
-            thread_id: Some(ref tid),
-        } = actor
-            && owner != tid
+        if let Actor::Agent { ref thread_id } = actor
+            && thread_id.as_deref() != Some(owner)
         {
-            anyhow::bail!("T-{id} belongs to thread {owner}, not {tid}");
+            let who = thread_id.as_deref().unwrap_or("<unbound>");
+            anyhow::bail!("T-{id} belongs to thread {owner}, not {who}");
         }
     }
 
@@ -1435,18 +1435,17 @@ pub fn update(
     };
 
     // Cross-thread guard for agents mutating checklist status or closing another thread's task.
-    if let Actor::Agent {
-        thread_id: Some(ref tid),
-    } = actor
+    if let Actor::Agent { ref thread_id } = actor
         && let Some(owner) = t.owner_thread.as_deref()
-        && owner != tid
+        && thread_id.as_deref() != Some(owner)
         && (patch.status.is_some()
             || patch.close.is_some()
             || patch.done.is_some()
             || patch.reject.is_some())
     {
+        let who = thread_id.as_deref().unwrap_or("<unbound>");
         anyhow::bail!(
-            "T-{id} belongs to thread {owner}, not {tid}; claim with steal: true or return it first"
+            "T-{id} belongs to thread {owner}, not {who}; claim with steal: true or return it first"
         );
     }
 
@@ -2158,6 +2157,49 @@ mod tests {
             .unwrap();
         assert_eq!(remapped.project_id, "p-bf");
         assert_eq!(remapped.project_name, "blockfield");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unbound_agent_cannot_mutate_or_return_owned_checklist_task() {
+        let (dir, paths) = fx("unbound-guard");
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Owned".into(),
+                project: Some("agentdeck".into()),
+                owner_thread: Some("t-owner".into()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap();
+
+        let err = update(
+            &paths,
+            None,
+            t.id,
+            Actor::Agent { thread_id: None },
+            TaskPatch {
+                status: Some("running".into()),
+                ..TaskPatch::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("belongs to thread t-owner"), "{err}");
+
+        let err = return_to_backlog(
+            &paths,
+            None,
+            Actor::Agent { thread_id: None },
+            &[t.id],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("belongs to thread t-owner"), "{err}");
 
         let _ = fs::remove_dir_all(dir);
     }

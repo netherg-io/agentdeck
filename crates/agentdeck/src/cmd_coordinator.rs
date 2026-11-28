@@ -264,7 +264,7 @@ fn phase_label(p: thread_state::RunPhase) -> &'static str {
 fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
     let threads = thread_state::list(paths);
     let t3_root = t3::t3_root().ok();
-    let store = tasks::load_and_reconcile(paths, t3_root.as_deref()).unwrap_or_default();
+    let store = tasks::load_and_reconcile(paths, t3_root.as_deref())?;
     if as_json {
         let rows: Vec<Value> = threads
             .iter()
