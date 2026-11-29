@@ -364,7 +364,7 @@ const PLUGIN_SKILLS: [(&str, &[(&str, &str)]); 3] = [
 /// (`shipped_skills_revision_is_bumped` pins the content hash). A build never
 /// rewrites skills that a build with a higher revision wrote, so a stale
 /// daemon or MCP server left running after an upgrade cannot roll them back.
-pub const PLUGIN_SKILLS_REV: u64 = 9;
+pub const PLUGIN_SKILLS_REV: u64 = 10;
 const PLUGIN_SKILLS_REV_FILE: &str = ".rev";
 
 fn stored_plugin_skills_rev(dir: &Path) -> u64 {
@@ -902,18 +902,22 @@ pub fn status(paths: &Paths, home: &Path, exe: &Path) -> Vec<PluginStatus> {
         ],
     });
     let threads = crate::thread_state::list(paths);
-    let open: usize = crate::backlog::projects(paths)
+    let t3_root = crate::t3::t3_root().ok();
+    let store = crate::tasks::load(paths, t3_root.as_deref()).unwrap_or_default();
+    let open_backlog = store.tasks.iter().filter(|t| t.is_backlog()).count();
+    let active_checklist = store
+        .tasks
         .iter()
-        .filter_map(|p| crate::backlog::load(paths, p).ok())
-        .map(|b| b.items.iter().filter(|e| e.status == "open").count())
-        .sum();
+        .filter(|t| t.is_open() && t.owner_thread.is_some())
+        .count();
     out.push(PluginStatus {
         name: PLUGIN_COORDINATOR,
         enabled: plugin_enabled(&reg, PLUGIN_COORDINATOR),
         available: true,
         detail: vec![
             format!("threads with state: {}", threads.len()),
-            format!("open backlog items: {open}"),
+            format!("active checklist tasks: {active_checklist}"),
+            format!("open backlog items: {open_backlog}"),
         ],
     });
     let app = crate::settings::read_approver(&reg);
@@ -1347,7 +1351,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((PLUGIN_SKILLS_REV, hash), (9, 0xfcc7_7ee8_837e_e9c6));
+        assert_eq!((PLUGIN_SKILLS_REV, hash), (10, 0xba27_16c5_c843_3cb5));
     }
 
     /// Every file, link and dir under `root` except agentdeck's own config

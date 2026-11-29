@@ -30,7 +30,6 @@ pub enum Page {
     Modules,
     Processes,
     Coordinator,
-    Backlog,
     Pool,
     Shared,
     Harnesses,
@@ -53,7 +52,6 @@ impl Page {
             Self::Modules => fl!(loader(), "nav-modules"),
             Self::Processes => fl!(loader(), "nav-processes"),
             Self::Coordinator => fl!(loader(), "nav-coordinator"),
-            Self::Backlog => fl!(loader(), "nav-backlog"),
             Self::ApproverSettings => fl!(loader(), "nav-approver-settings"),
             Self::CoordinatorSettings => fl!(loader(), "nav-coord-settings"),
             Self::Pool => fl!(loader(), "nav-pool"),
@@ -122,6 +120,7 @@ pub enum Message {
         thread: String,
         item: String,
     },
+    Tasks(pages::coordinator::Msg),
     CoordDone(Result<(), String>),
     Usage(usage::Msg),
     Settings(settings::Msg),
@@ -155,6 +154,42 @@ fn load_data(paths: agentdeck_core::Paths) -> Task<Message> {
             tokio::task::spawn_blocking(move || data::load(&paths))
                 .await
                 .unwrap_or_default()
+        },
+        Message::Loaded,
+    )
+}
+
+fn load_initial_data(paths: agentdeck_core::Paths) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let migrate_err = agentdeck_core::Registry::load(&paths)
+                    .ok()
+                    .filter(|r| {
+                        agentdeck_core::plugins::plugin_enabled(
+                            r,
+                            agentdeck_core::plugins::PLUGIN_COORDINATOR,
+                        )
+                    })
+                    .and_then(|_| {
+                        let root = agentdeck_core::t3::t3_root().ok();
+                        agentdeck_core::tasks::ensure_migrated(&paths, root.as_deref())
+                            .err()
+                            .map(|e| format!("tasks: {e:#}"))
+                    });
+                let mut loaded = data::load(&paths);
+                if migrate_err.is_some()
+                    && matches!(
+                        loaded.tasks_error.as_deref(),
+                        None | Some(data::TASKS_MIGRATION_PENDING)
+                    )
+                {
+                    loaded.tasks_error = migrate_err;
+                }
+                loaded
+            })
+            .await
+            .unwrap_or_default()
         },
         Message::Loaded,
     )
@@ -195,6 +230,7 @@ pub struct State {
     usage: usage::State,
     settings: settings::State,
     imagegen: imagegen::State,
+    tasks_ui: pages::coordinator::UiState,
     toasts: Vec<Toast>,
     next_toast: u64,
     dark: bool,
@@ -245,6 +281,7 @@ impl State {
                 usage: usage::State::default(),
                 settings: settings::State::default(),
                 imagegen: imagegen::State::default(),
+                tasks_ui: pages::coordinator::UiState::default(),
                 toasts: Vec::new(),
                 next_toast: 0,
                 dark: true,
@@ -252,7 +289,9 @@ impl State {
             Task::batch([
                 match first {
                     // Drift loads up front too: the sidebar badge needs it.
-                    Some(paths) => Task::batch([load_data(paths.clone()), load_drift(&paths)]),
+                    Some(paths) => {
+                        Task::batch([load_initial_data(paths.clone()), load_drift(&paths)])
+                    }
                     None => Task::none(),
                 },
                 iced::system::theme().map(Message::ThemeMode),
@@ -281,6 +320,7 @@ impl State {
             usage: usage::State::default(),
             settings: settings::State::default(),
             imagegen: imagegen::State::default(),
+            tasks_ui: pages::coordinator::UiState::default(),
             toasts: Vec::new(),
             next_toast: 0,
             dark: true,
@@ -360,8 +400,15 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             _ => Task::none(),
         },
-        Message::Loaded(data) => {
+        Message::Loaded(mut data) => {
             state.loading = false;
+            // Read-only polls only see "pending"; keep the real
+            // migration error.
+            if data.tasks_error.as_deref() == Some(data::TASKS_MIGRATION_PENDING)
+                && state.data.tasks_error.is_some()
+            {
+                data.tasks_error = state.data.tasks_error.take();
+            }
             state.data = data;
             Task::none()
         }
@@ -904,12 +951,20 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             Some(paths) => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
+                        let t3_root = agentdeck_core::t3::t3_root().ok();
                         if grant {
                             agentdeck_core::thread_state::grant_mandate_if_matches(
-                                &paths, &thread, &expected,
+                                &paths,
+                                t3_root.as_deref(),
+                                &thread,
+                                &expected,
                             )
                         } else {
-                            agentdeck_core::thread_state::revoke_mandate(&paths, &thread)
+                            agentdeck_core::thread_state::revoke_mandate(
+                                &paths,
+                                t3_root.as_deref(),
+                                &thread,
+                            )
                         }
                         .map(|_| ())
                         .map_err(|e| format!("{e:#}"))
@@ -944,6 +999,317 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             ),
             None => Task::none(),
         },
+        Message::Tasks(tmsg) => {
+            use pages::coordinator::{AddTaskForm, Msg as TMsg, ProjectChoice};
+            match tmsg {
+                TMsg::SelectProject(p) => {
+                    state.tasks_ui.selected_project = p;
+                    Task::none()
+                }
+                TMsg::ToggleCompleted(v) => {
+                    state.tasks_ui.show_completed = v;
+                    Task::none()
+                }
+                TMsg::ToggleHistory => {
+                    state.tasks_ui.show_history = !state.tasks_ui.show_history;
+                    Task::none()
+                }
+                TMsg::ToggleTask(id) => {
+                    if state.tasks_ui.expanded_task == Some(id) {
+                        state.tasks_ui.expanded_task = None;
+                    } else {
+                        state.tasks_ui.expanded_task = Some(id);
+                    }
+                    state.tasks_ui.close_note.clear();
+                    Task::none()
+                }
+                TMsg::NoteInput(s) => {
+                    state.tasks_ui.close_note = s;
+                    Task::none()
+                }
+                TMsg::OpenAdd => {
+                    let default_proj = state
+                        .tasks_ui
+                        .selected_project
+                        .as_deref()
+                        .and_then(|pid| {
+                            state
+                                .data
+                                .t3_projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| ProjectChoice {
+                                    id: p.id.clone(),
+                                    title: p.title.clone(),
+                                })
+                        })
+                        .or_else(|| {
+                            state.data.t3_projects.first().map(|p| ProjectChoice {
+                                id: p.id.clone(),
+                                title: p.title.clone(),
+                            })
+                        });
+                    state.tasks_ui.next_add_seq = state.tasks_ui.next_add_seq.wrapping_add(1);
+                    state.tasks_ui.adding = Some(AddTaskForm {
+                        seq: state.tasks_ui.next_add_seq,
+                        project: default_proj,
+                        ..AddTaskForm::default()
+                    });
+                    Task::none()
+                }
+                TMsg::CancelAdd => {
+                    state.tasks_ui.adding = None;
+                    Task::none()
+                }
+                TMsg::AddProject(p) => {
+                    if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        f.project = Some(p);
+                        f.error = None;
+                    }
+                    Task::none()
+                }
+                TMsg::AddProjectFallback(s) => {
+                    if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        f.project_fallback = s;
+                        f.error = None;
+                    }
+                    Task::none()
+                }
+                TMsg::AddTitle(s) => {
+                    if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        f.title = s;
+                        f.error = None;
+                    }
+                    Task::none()
+                }
+                TMsg::AddPr(s) => {
+                    if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        f.pr = s;
+                        f.error = None;
+                    }
+                    Task::none()
+                }
+                TMsg::AddBody(s) => {
+                    if let Some(f) = state.tasks_ui.adding.as_mut() {
+                        f.body = s;
+                        f.error = None;
+                    }
+                    Task::none()
+                }
+                TMsg::SubmitAdd => {
+                    let Some(form) = state.tasks_ui.adding.as_mut() else {
+                        return Task::none();
+                    };
+                    if form.saving {
+                        return Task::none();
+                    }
+                    let project = form
+                        .project
+                        .as_ref()
+                        .map(|p| p.id.clone())
+                        .unwrap_or_else(|| form.project_fallback.trim().to_string());
+                    if form.title.trim().is_empty() || project.is_empty() {
+                        return Task::none();
+                    }
+                    let Some(paths) = state.paths.clone() else {
+                        return Task::none();
+                    };
+                    let seq = form.seq;
+                    let title = form.title.clone();
+                    let pr = form.pr.clone();
+                    let body = form.body.clone();
+                    form.error = None;
+                    form.saving = true;
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let t3_root = agentdeck_core::t3::t3_root().ok();
+                                agentdeck_core::tasks::add(
+                                    &paths,
+                                    t3_root.as_deref(),
+                                    agentdeck_core::tasks::NewTask {
+                                        title,
+                                        project: Some(project),
+                                        pr,
+                                        body,
+                                        ..Default::default()
+                                    },
+                                )
+                                .map(|_| ())
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        move |result| Message::Tasks(TMsg::AddDone { seq, result }),
+                    )
+                }
+                TMsg::AddDone { seq, result } => match result {
+                    Ok(()) => {
+                        if state.tasks_ui.adding.as_ref().is_some_and(|f| f.seq == seq) {
+                            state.tasks_ui.adding = None;
+                        }
+                        match state.paths.clone() {
+                            Some(paths) => load_data(paths),
+                            None => Task::none(),
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(f) = state.tasks_ui.adding.as_mut().filter(|f| f.seq == seq) {
+                            f.saving = false;
+                            f.error = Some(error);
+                        } else {
+                            state.toast(error, true);
+                        }
+                        Task::none()
+                    }
+                },
+                TMsg::CloseTask { id, reject } => {
+                    let note = std::mem::take(&mut state.tasks_ui.close_note);
+                    state.tasks_ui.expanded_task = None;
+                    match state.paths.clone() {
+                        Some(paths) => Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let t3_root = agentdeck_core::t3::t3_root().ok();
+                                    let patch = if reject {
+                                        agentdeck_core::tasks::TaskPatch {
+                                            reject: Some(note),
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        agentdeck_core::tasks::TaskPatch {
+                                            owner_close: Some(note),
+                                            ..Default::default()
+                                        }
+                                    };
+                                    agentdeck_core::tasks::update(
+                                        &paths,
+                                        t3_root.as_deref(),
+                                        id,
+                                        agentdeck_core::tasks::Actor::Owner,
+                                        patch,
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}"))
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r)
+                            },
+                            Message::CoordDone,
+                        ),
+                        None => Task::none(),
+                    }
+                }
+                TMsg::ReturnTask(id) => {
+                    let note = std::mem::take(&mut state.tasks_ui.close_note);
+                    state.tasks_ui.expanded_task = None;
+                    match state.paths.clone() {
+                        Some(paths) => Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let t3_root = agentdeck_core::t3::t3_root().ok();
+                                    let note_opt = (!note.trim().is_empty()).then_some(note);
+                                    agentdeck_core::tasks::return_to_backlog(
+                                        &paths,
+                                        t3_root.as_deref(),
+                                        agentdeck_core::tasks::Actor::Owner,
+                                        &[id],
+                                        note_opt.as_deref(),
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}"))
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r)
+                            },
+                            Message::CoordDone,
+                        ),
+                        None => Task::none(),
+                    }
+                }
+                TMsg::ReturnAllOpen(thread) => match state.paths.clone() {
+                    Some(paths) => Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let t3_root = agentdeck_core::t3::t3_root().ok();
+                                agentdeck_core::tasks::return_all_open_for_thread(
+                                    &paths,
+                                    t3_root.as_deref(),
+                                    &thread,
+                                    None,
+                                )
+                                .map(|_| ())
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        Message::CoordDone,
+                    ),
+                    None => Task::none(),
+                },
+                TMsg::ReopenTask(id) => {
+                    state.tasks_ui.expanded_task = None;
+                    match state.paths.clone() {
+                        Some(paths) => Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let t3_root = agentdeck_core::t3::t3_root().ok();
+                                    agentdeck_core::tasks::update(
+                                        &paths,
+                                        t3_root.as_deref(),
+                                        id,
+                                        agentdeck_core::tasks::Actor::Owner,
+                                        agentdeck_core::tasks::TaskPatch {
+                                            reopen: true,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}"))
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r)
+                            },
+                            Message::CoordDone,
+                        ),
+                        None => Task::none(),
+                    }
+                }
+                TMsg::MoveProject { id, project } => match state.paths.clone() {
+                    Some(paths) => Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let t3_root = agentdeck_core::t3::t3_root().ok();
+                                agentdeck_core::tasks::update(
+                                    &paths,
+                                    t3_root.as_deref(),
+                                    id,
+                                    agentdeck_core::tasks::Actor::Owner,
+                                    agentdeck_core::tasks::TaskPatch {
+                                        project: Some(project.id),
+                                        ..Default::default()
+                                    },
+                                )
+                                .map(|_| ())
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        Message::CoordDone,
+                    ),
+                    None => Task::none(),
+                },
+            }
+        }
         Message::CoordDone(result) => {
             if let Err(error) = result {
                 state.toast(error, true);
@@ -1060,7 +1426,6 @@ fn modal(state: &State) -> Option<Modal<'_, Message>> {
         | Page::RouterSettings
         | Page::ImagegenSettings
         | Page::Coordinator
-        | Page::Backlog
         | Page::ApproverSettings
         | Page::CoordinatorSettings
         | Page::Modules => None,
@@ -1164,7 +1529,6 @@ fn sidebar(state: &State) -> Element<'_, Message> {
             agentdeck_core::plugins::PLUGIN_COORDINATOR,
             &[
                 (Page::Coordinator, st::Icon::CircleCheck),
-                (Page::Backlog, st::Icon::List),
                 (Page::CoordinatorSettings, st::Icon::Wrench),
             ],
         ),
@@ -1267,8 +1631,10 @@ fn header(state: &State) -> Element<'_, Message> {
         ),
         Page::Shared => (t("shared-title"), None),
         Page::Harnesses => (t("harness-title"), None),
-        Page::Coordinator => (t("nav-coordinator"), None),
-        Page::Backlog => (t("nav-backlog"), None),
+        Page::Coordinator => (
+            t("nav-coordinator"),
+            Some(pages::coordinator::header_actions(&state.tasks_ui).map(Message::Tasks)),
+        ),
         Page::ApproverSettings => (t("approver-settings-title"), None),
         Page::CoordinatorSettings => (t("coord-settings-title"), None),
         Page::Processes => (
@@ -1293,8 +1659,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
         Page::ImagegenSettings => imagegen::view(&state.imagegen).map(Message::Imagegen),
         Page::Modules => pages::plugins::view(&state.data, &state.plugin_open),
         Page::Processes => pages::processes::view(&state.data, &state.proc_ui),
-        Page::Coordinator => pages::coordinator::view(&state.data),
-        Page::Backlog => pages::coordinator::backlog_view(&state.data),
+        Page::Coordinator => pages::coordinator::view(&state.data, &state.tasks_ui),
         Page::ApproverSettings => settings::approver_view(&state.settings).map(Message::Settings),
         Page::CoordinatorSettings => settings::coord_view(&state.settings).map(Message::Settings),
         Page::Pool => pool::view(&state.pool).map(Message::Pool),

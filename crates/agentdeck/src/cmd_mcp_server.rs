@@ -18,12 +18,86 @@ use agentdeck_coordinator::hygiene::{check_disk_ok, find_stale_worktrees};
 use agentdeck_coordinator::pool::{PoolSelection, select_coordinator};
 use agentdeck_coordinator::t3_control::observe_thread_sqlite;
 use agentdeck_core::shared::InstructionChoice;
-use agentdeck_core::{Change, Paths, Registry, backlog, manage, plugins, sync, thread_state};
+use agentdeck_core::{Change, Paths, Registry, manage, plugins, sync, tasks, thread_state};
 use serde_json::{Value, json};
 
 use crate::cmd_coordinator;
 
 const PROTOCOL: &str = "2025-06-18";
+
+fn task_tools(project_name: &Value, task_id: &Value, thread: &Value) -> Vec<Value> {
+    vec![
+        json!({
+            "name": "task_list",
+            "description": "List tasks in the unified project backlog and thread checklists. Without `id`: compact rows (`ref` T-<n>, `project`, `status`, `owner_thread`, `pr`, `labels`, `note`). With `id`: full task including body, close_when, closed proof and history. `scope`: backlog (default: open tasks not in any checklist), checklist (tasks owned by this thread), closed, or all. `project` filters by T3 project name/id; `label` filters by label.",
+            "inputSchema": {"type": "object", "properties": {
+                "project": project_name,
+                "id": task_id,
+                "scope": {"type": "string", "enum": ["backlog", "checklist", "closed", "all"]},
+                "label": {"type": "string"},
+                "thread": thread
+            }}
+        }),
+        json!({
+            "name": "task_add",
+            "description": "Create a task (`T-<n>`). Defaults to the current thread's T3 project backlog; pass `project` for another T3 project, or `in_checklist: true` to place it directly in this thread's checklist. Checklist law: once a task is in your checklist, keep its status updated and close it with proof or return it (`task_return`) before completing. Pass `pr` (e.g. \"PR #70\") when linked to a pull request.",
+            "inputSchema": {"type": "object", "required": ["title"], "properties": {
+                "title": {"type": "string"},
+                "project": project_name,
+                "body": {"type": "string", "description": "Report, evidence paths, repo@sha"},
+                "close_when": {"type": "string", "description": "Closing criterion"},
+                "pr": {"type": "string", "description": "Optional linked PR (e.g. PR #70 or owner/repo#70)"},
+                "note": {"type": "string", "description": "One-line current status note"},
+                "labels": {"type": "array", "items": {"type": "string"}},
+                "links": {"type": "array", "items": {"type": "string"}},
+                "in_checklist": {"type": "boolean", "description": "True to add directly to this thread's checklist instead of the backlog"},
+                "status": {"type": "string", "enum": ["todo", "running", "review", "blocked"], "description": "Initial checklist status (only with in_checklist: true)"},
+                "thread": thread
+            }}
+        }),
+        json!({
+            "name": "task_claim",
+            "description": "Move one or more open tasks from the backlog into this thread's checklist (removing them from the backlog). Refuses tasks already in another live thread's checklist unless `steal: true`.",
+            "inputSchema": {"type": "object", "required": ["ids"], "properties": {
+                "ids": {"type": "array", "items": task_id},
+                "status": {"type": "string", "enum": ["todo", "running", "review", "blocked"]},
+                "steal": {"type": "boolean", "description": "Take over a task currently in another thread's checklist"},
+                "thread": thread
+            }}
+        }),
+        json!({
+            "name": "task_return",
+            "description": "Return one or more open tasks from this thread's checklist back to the backlog (for deferred or unstarted work). Appends optional `note` to history.",
+            "inputSchema": {"type": "object", "required": ["ids"], "properties": {
+                "ids": {"type": "array", "items": task_id},
+                "note": {"type": "string", "description": "Why the task is returning to the backlog"},
+                "thread": thread
+            }}
+        }),
+        json!({
+            "name": "task_update",
+            "description": "Update a task (`T-<n>`): replace metadata (`title`, `body`, `close_when`, `pr`, `project`, `labels`, `links`, `note`), append `history_note`, change checklist `status` (todo/running/review/blocked), or close with proof: `close` ({pr, sha}) after merge+green CI, `done` (evidence) for work without a PR, `reject` (reason) to close without a fix, or `reopen: true` on a closed task (always returns to backlog). Owner-side tasks without a PR can also be closed directly by the owner in agentdeck GUI.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": task_id,
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "close_when": {"type": "string"},
+                "pr": {"type": "string"},
+                "project": project_name,
+                "labels": {"type": "array", "items": {"type": "string"}},
+                "links": {"type": "array", "items": {"type": "string"}},
+                "note": {"type": "string"},
+                "history_note": {"type": "string", "description": "Append a dated line to task history"},
+                "status": {"type": "string", "enum": ["todo", "running", "review", "blocked"]},
+                "close": {"type": "object", "required": ["pr", "sha"], "properties": {"pr": {"type": "string"}, "sha": {"type": "string"}}},
+                "reject": {"type": "string", "description": "Close without a fix: the reason (obsolete, duplicate, declined)"},
+                "done": {"type": "string", "description": "Close work that has no PR: what was done and how it was verified"},
+                "reopen": {"type": "boolean"},
+                "thread": thread
+            }}
+        }),
+    ]
+}
 
 fn tools() -> Value {
     let project = json!({
@@ -32,13 +106,17 @@ fn tools() -> Value {
     });
     let project_name = json!({
         "type": "string",
-        "description": "Backlog project slug (a-z, 0-9, '-'), e.g. blockfield"
+        "description": "T3 Code project name or project_id (e.g. blockfield, Blockfield Launcher). Omit to default to this thread's T3 project."
+    });
+    let task_id = json!({
+        "oneOf": [{"type": "integer"}, {"type": "string"}],
+        "description": "Task id (integer or T-<n>, e.g. 42 or \"T-42\")"
     });
     let thread = json!({
         "type": "string",
         "description": "T3 thread id. Omit to use this session's thread (T3CODE_THREAD_ID)."
     });
-    json!([
+    let mut list = match json!([
         {
             "name": "skills_list",
             "description": "Every skill the harnesses see: name, origin (own, installed, plugin, project, harness, system), description, whether the model may invoke it, per-harness problems, and conflicts (shadowed copies, a shared skill shadowing a Codex system skill, a harness keeping its own copy, a project skill overriding a global one).",
@@ -99,22 +177,6 @@ fn tools() -> Value {
                 "mandate": {"type": "object", "description": "Structured Run Mandate (project, allowed_hosts, allowed_apps, allow_releases, fix_forward_max, review_rounds_max, notes)"},
                 "sleep_until": {"type": ["string", "null"], "description": "RFC3339 UTC deadline while sleeping_for_quota; null clears it"},
                 "record_checkpoint": {"type": "boolean"},
-                "thread": thread
-            }}
-        },
-        {
-            "name": "checklist_update",
-            "description": "The owner's progress checklist for this T3 thread, shown in agentdeck's GUI and applet. Upsert items by `id` (a new id needs `title`; status defaults to todo) and drop `remove` ids. Status: todo, running, review, done, blocked, held. `note` is one line on what runs or blocks now; `links` cite PRs, issues and backlog items. `project` binds the thread to a backlog project. Update it whenever an item changes state.",
-            "inputSchema": {"type": "object", "properties": {
-                "items": {"type": "array", "items": {"type": "object", "required": ["id"], "properties": {
-                    "id": {"type": "string"},
-                    "title": {"type": "string"},
-                    "status": {"type": "string", "enum": ["todo", "running", "review", "done", "blocked", "held"]},
-                    "note": {"type": "string"},
-                    "links": {"type": "array", "items": {"type": "string"}}
-                }}},
-                "remove": {"type": "array", "items": {"type": "string"}},
-                "project": project_name,
                 "thread": thread
             }}
         },
@@ -194,46 +256,6 @@ fn tools() -> Value {
             }}
         },
         {
-            "name": "backlog_list",
-            "description": "A project's coordinator backlog (findings, follow-ups, deferred steps, owner decisions to act on). Without `id`: one line per item; with `id`: the full item with history. Status filter: open (default), closed or all; `label` filters by label such as next-release or partial.",
-            "inputSchema": {"type": "object", "required": ["project"], "properties": {
-                "project": project_name,
-                "id": {"type": "integer"},
-                "status": {"type": "string", "enum": ["open", "closed", "all"]},
-                "label": {"type": "string"}
-            }}
-        },
-        {
-            "name": "backlog_add",
-            "description": "Add a backlog item at once for anything unfinished: a finding, follow-up, deferred step or verbatim owner decision to act on. Returns its id; cite it as `backlog:<project>#<id>`.",
-            "inputSchema": {"type": "object", "required": ["project", "title"], "properties": {
-                "project": project_name,
-                "title": {"type": "string"},
-                "body": {"type": "string", "description": "Report, evidence paths, repo@sha"},
-                "close_when": {"type": "string", "description": "Closing criterion"},
-                "labels": {"type": "array", "items": {"type": "string"}},
-                "links": {"type": "array", "items": {"type": "string"}}
-            }}
-        },
-        {
-            "name": "backlog_update",
-            "description": "Change a backlog item: fields replace, `note` appends a dated history line, `close` ({pr, sha}) closes it once the fix is merged with green CI, `reject` (reason) closes it without a fix, `done` (evidence) closes an item whose work has no PR (prod config, a rotation, a check), `reopen` opens it again.",
-            "inputSchema": {"type": "object", "required": ["project", "id"], "properties": {
-                "project": project_name,
-                "id": {"type": "integer"},
-                "title": {"type": "string"},
-                "body": {"type": "string"},
-                "close_when": {"type": "string"},
-                "labels": {"type": "array", "items": {"type": "string"}},
-                "links": {"type": "array", "items": {"type": "string"}},
-                "note": {"type": "string"},
-                "close": {"type": "object", "required": ["pr", "sha"], "properties": {"pr": {"type": "string"}, "sha": {"type": "string"}}},
-                "reject": {"type": "string", "description": "Close without a fix: the reason (obsolete, duplicate, declined by the owner)"},
-                "done": {"type": "string", "description": "Close work that has no PR: what was done and how it was verified"},
-                "reopen": {"type": "boolean"}
-            }}
-        },
-        {
             "name": "drift_resolve",
             "description": "Resolve one instruction-file decision from drift_list: `shared` makes the file a link to the shared instructions (its local text is backed up), `local` makes the file's text the shared instructions.",
             "inputSchema": {"type": "object", "required": ["path", "choice"], "properties": {
@@ -286,7 +308,12 @@ fn tools() -> Value {
                 }
             }
         }
-    ])
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    };
+    list.extend(task_tools(&project_name, &task_id, &thread));
+    Value::Array(list)
 }
 
 fn home() -> anyhow::Result<PathBuf> {
@@ -314,11 +341,12 @@ fn project_arg(args: &Value) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
-const COORDINATOR_TOOLS: [&str; 12] = [
-    "checklist_update",
-    "backlog_list",
-    "backlog_add",
-    "backlog_update",
+const COORDINATOR_TOOLS: [&str; 13] = [
+    "task_list",
+    "task_add",
+    "task_claim",
+    "task_return",
+    "task_update",
     "owner_inbox_add",
     "owner_inbox_resolve",
     "owner_inbox_list",
@@ -346,6 +374,30 @@ fn thread_arg(args: &Value) -> anyhow::Result<String> {
         .ok_or_else(|| {
             anyhow::anyhow!("no T3 thread: pass `thread` (this session has no T3CODE_THREAD_ID)")
         })
+}
+
+/// Resolve a thread ID for mutating task tools: when this MCP session is bound
+/// to `T3CODE_THREAD_ID`, reject any explicit `thread` that differs from it.
+fn write_thread_arg(args: &Value) -> anyhow::Result<String> {
+    if let (Some(req), Some(own)) = (str_arg(args, "thread"), session_thread())
+        && req != own
+    {
+        anyhow::bail!("cannot mutate tasks for thread {req:?} from session thread {own:?}");
+    }
+    thread_arg(args)
+}
+
+/// Optional variant of `write_thread_arg` for task mutations where an unbound
+/// session may omit `thread`.
+fn optional_write_thread_arg(args: &Value) -> anyhow::Result<Option<String>> {
+    let explicit = str_arg(args, "thread");
+    let own = session_thread();
+    if let (Some(req), Some(own_tid)) = (explicit, &own)
+        && req != own_tid
+    {
+        anyhow::bail!("cannot mutate tasks for thread {req:?} from session thread {own_tid:?}");
+    }
+    Ok(explicit.map(str::to_string).or(own))
 }
 
 /// Resolve `(current_instance, current_model)` for pool hysteresis/proactive rotation:
@@ -528,16 +580,42 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
         "state_read" => {
             let id = thread_arg(args)?;
             let t3 = agentdeck_core::t3::t3_root().ok();
+            // An unreadable store must not look like an empty checklist.
+            let thread_tasks = tasks::tasks_for_thread(paths, t3.as_deref(), &id)?;
+            let open_tasks = thread_tasks.iter().filter(|t| t.is_open()).count();
+            let checklist_rows: Vec<Value> = thread_tasks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "ref": t.code(),
+                        "project_id": t.project_id,
+                        "project": t.project_name,
+                        "title": t.title,
+                        "status": t.status,
+                        "pr": t.pr,
+                        "note": t.note,
+                        "links": t.links,
+                    })
+                })
+                .collect();
             match thread_state::read(paths, t3.as_deref(), &id)? {
                 Some(f) => {
                     let stale = f.data.state_stale();
                     let mut v = serde_json::to_value(f)?;
                     v["state_stale"] = json!(stale);
+                    v["checklist"] = json!(checklist_rows);
+                    v["open_tasks"] = json!(open_tasks);
                     Ok(v)
                 }
-                None => Ok(
-                    json!({ "thread": id, "state": null, "state_stale": false, "checklist_updates_since_state": 0 }),
-                ),
+                None => Ok(json!({
+                    "thread": id,
+                    "state": null,
+                    "state_stale": false,
+                    "checklist_updates_since_state": 0,
+                    "checklist": checklist_rows,
+                    "open_tasks": open_tasks,
+                })),
             }
         }
         "state_write" => {
@@ -633,10 +711,11 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             }
             Ok(out)
         }
-        "checklist_update"
-        | "backlog_list"
-        | "backlog_add"
-        | "backlog_update"
+        "task_list"
+        | "task_add"
+        | "task_claim"
+        | "task_return"
+        | "task_update"
         | "owner_inbox_add"
         | "owner_inbox_resolve"
         | "owner_inbox_list"
@@ -649,65 +728,171 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
         {
             anyhow::bail!("the agentdeck coordinator plugin is disabled")
         }
-        "checklist_update" => {
-            let id = thread_arg(args)?;
+        "task_list" => {
             let t3 = agentdeck_core::t3::t3_root().ok();
-            let items: Vec<thread_state::ItemPatch> =
-                serde_json::from_value(args.get("items").cloned().unwrap_or(json!([])))?;
-            let remove: Vec<String> =
-                serde_json::from_value(args.get("remove").cloned().unwrap_or(json!([])))?;
-            let (s, report) = thread_state::update_checklist(
+            let store = tasks::load_and_reconcile(paths, t3.as_deref())?;
+            if let Some(id_val) = args.get("id").filter(|v| !v.is_null()) {
+                let id = tasks::parse_task_id(id_val)?;
+                let t = store
+                    .tasks
+                    .into_iter()
+                    .find(|t| t.id == id)
+                    .ok_or_else(|| anyhow::anyhow!("no task T-{id}"))?;
+                let mut v = serde_json::to_value(&t)?;
+                v["ref"] = json!(t.code());
+                return Ok(v);
+            }
+            let scope = str_arg(args, "scope").unwrap_or("backlog");
+            let label = str_arg(args, "label");
+            let project_filter = match str_arg(args, "project") {
+                Some(p) => Some(tasks::resolve_project(t3.as_deref(), Some(p), None)?.0),
+                None => None,
+            };
+            let thread_filter = if scope == "checklist" {
+                Some(thread_arg(args)?)
+            } else {
+                str_arg(args, "thread").map(str::to_string)
+            };
+            let rows: Vec<Value> = tasks::query(
+                &store.tasks,
+                scope,
+                thread_filter.as_deref(),
+                project_filter.as_deref(),
+                label,
+            )?
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "ref": t.code(),
+                    "project_id": t.project_id,
+                    "project": t.project_name,
+                    "title": t.title,
+                    "status": t.status,
+                    "owner_thread": t.owner_thread,
+                    "pr": t.pr,
+                    "labels": t.labels,
+                    "links": t.links,
+                    "note": t.note,
+                    "updated": t.updated,
+                })
+            })
+            .collect();
+            Ok(json!({ "scope": scope, "items": rows }))
+        }
+        "task_add" => {
+            let t3 = agentdeck_core::t3::t3_root().ok();
+            let in_checklist = args
+                .get("in_checklist")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tid = if in_checklist {
+                Some(write_thread_arg(args)?)
+            } else {
+                optional_write_thread_arg(args)?
+            };
+            let mut new: tasks::NewTask = serde_json::from_value(args.clone())?;
+            // Resolve project from session thread when omitted, but only assign
+            // `owner_thread` when `in_checklist: true`.
+            if new.project.is_none()
+                && !in_checklist
+                && let Some(ref session_tid) = tid
+            {
+                let (pid, _) = tasks::resolve_project(t3.as_deref(), None, Some(session_tid))?;
+                new.project = Some(pid);
+            }
+            new.owner_thread = if in_checklist { tid } else { None };
+            let (t, report) = tasks::add(paths, t3.as_deref(), new)?;
+            if let Some(r) = report {
+                crate::sync_watch::notify_send("Координатор".into(), r.text());
+            }
+            Ok(json!({
+                "id": t.id,
+                "ref": t.code(),
+                "project_id": t.project_id,
+                "project": t.project_name,
+                "status": t.status,
+                "owner_thread": t.owner_thread,
+            }))
+        }
+        "task_claim" => {
+            let tid = write_thread_arg(args)?;
+            let t3 = agentdeck_core::t3::t3_root().ok();
+            let ids_val = args
+                .get("ids")
+                .ok_or_else(|| anyhow::anyhow!("ids is required"))?;
+            let ids = tasks::parse_task_ids(ids_val)?;
+            let status = str_arg(args, "status");
+            let steal = args.get("steal").and_then(Value::as_bool).unwrap_or(false);
+            let (claimed, report, (done, total)) =
+                tasks::claim(paths, t3.as_deref(), &tid, &ids, status, steal)?;
+            if let Some(r) = report {
+                crate::sync_watch::notify_send("Координатор".into(), r.text());
+            }
+            let refs: Vec<String> = claimed.iter().map(tasks::Task::code).collect();
+            Ok(json!({
+                "thread": tid,
+                "claimed": refs,
+                "done": done,
+                "total": total,
+            }))
+        }
+        "task_return" => {
+            let tid = write_thread_arg(args)?;
+            let t3 = agentdeck_core::t3::t3_root().ok();
+            let ids_val = args
+                .get("ids")
+                .ok_or_else(|| anyhow::anyhow!("ids is required"))?;
+            let ids = tasks::parse_task_ids(ids_val)?;
+            let note = str_arg(args, "note");
+            let (returned, report, (done, total)) = tasks::return_to_backlog(
                 paths,
                 t3.as_deref(),
-                &id,
-                str_arg(args, "project"),
-                &items,
-                &remove,
+                tasks::Actor::Agent {
+                    thread_id: Some(tid.clone()),
+                },
+                &ids,
+                note,
             )?;
             if let Some(r) = report {
                 crate::sync_watch::notify_send("Координатор".into(), r.text());
             }
-            let (done, total) = s.progress();
-            Ok(json!({ "thread": id, "done": done, "total": total, "updated": s.updated }))
+            let refs: Vec<String> = returned.iter().map(tasks::Task::code).collect();
+            Ok(json!({
+                "thread": tid,
+                "returned": refs,
+                "done": done,
+                "total": total,
+            }))
         }
-        "backlog_list" => {
-            let project =
-                str_arg(args, "project").ok_or_else(|| anyhow::anyhow!("project is required"))?;
-            let b = backlog::load(paths, project)?;
-            if let Some(n) = args.get("id").and_then(Value::as_u64) {
-                let e = b.items.into_iter().find(|e| e.id == n);
-                return e
-                    .map(|e| Ok(serde_json::to_value(e)?))
-                    .unwrap_or_else(|| anyhow::bail!("{project} has no backlog item {n}"));
-            }
-            let status = str_arg(args, "status").unwrap_or("open");
-            let label = str_arg(args, "label");
-            let rows: Vec<Value> = b
-                .items
-                .iter()
-                .filter(|e| status == "all" || e.status == status)
-                .filter(|e| label.is_none_or(|l| e.labels.iter().any(|x| x == l)))
-                .map(|e| json!({ "id": e.id, "title": e.title, "status": e.status, "labels": e.labels, "links": e.links, "updated": e.updated }))
-                .collect();
-            Ok(json!({ "project": project, "items": rows }))
-        }
-        "backlog_add" => {
-            let project =
-                str_arg(args, "project").ok_or_else(|| anyhow::anyhow!("project is required"))?;
-            let new: backlog::NewEntry = serde_json::from_value(args.clone())?;
-            let e = backlog::add(paths, project, new)?;
-            Ok(json!({ "id": e.id, "ref": format!("backlog:{project}#{}", e.id) }))
-        }
-        "backlog_update" => {
-            let project =
-                str_arg(args, "project").ok_or_else(|| anyhow::anyhow!("project is required"))?;
-            let id = args
+        "task_update" => {
+            let t3 = agentdeck_core::t3::t3_root().ok();
+            let id_val = args
                 .get("id")
-                .and_then(Value::as_u64)
                 .ok_or_else(|| anyhow::anyhow!("id is required"))?;
-            let patch: backlog::Patch = serde_json::from_value(args.clone())?;
-            let e = backlog::update(paths, project, id, patch)?;
-            Ok(json!({ "id": e.id, "status": e.status, "updated": e.updated }))
+            let id = tasks::parse_task_id(id_val)?;
+            let mut patch: tasks::TaskPatch = serde_json::from_value(args.clone())?;
+            patch.owner_close = None; // MCP agents cannot forge owner_close
+            let tid = optional_write_thread_arg(args)?;
+            let (t, report) = tasks::update(
+                paths,
+                t3.as_deref(),
+                id,
+                tasks::Actor::Agent { thread_id: tid },
+                patch,
+            )?;
+            if let Some(r) = report {
+                crate::sync_watch::notify_send("Координатор".into(), r.text());
+            }
+            Ok(json!({
+                "id": t.id,
+                "ref": t.code(),
+                "project_id": t.project_id,
+                "project": t.project_name,
+                "status": t.status,
+                "owner_thread": t.owner_thread,
+                "updated": t.updated,
+            }))
         }
         "owner_inbox_add" => {
             let id = thread_arg(args)?;
@@ -989,11 +1174,16 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
 fn init_instructions(paths: &Paths) -> String {
     let enabled = Registry::load(paths)
         .is_ok_and(|r| plugins::plugin_enabled(&r, plugins::PLUGIN_MCP_SERVER));
-    let found = session_thread().filter(|_| enabled).and_then(|id| {
-        let t3 = agentdeck_core::t3::t3_root().ok();
-        thread_state::read(paths, t3.as_deref(), &id).ok().flatten()
-    });
-    thread_state::instructions(found.as_ref())
+    let t3 = agentdeck_core::t3::t3_root().ok();
+    let tid = session_thread().filter(|_| enabled);
+    let found = tid
+        .as_deref()
+        .and_then(|id| thread_state::read(paths, t3.as_deref(), id).ok().flatten());
+    let thread_tasks = tid
+        .as_deref()
+        .and_then(|id| tasks::tasks_for_thread(paths, t3.as_deref(), id).ok())
+        .unwrap_or_default();
+    thread_state::instructions(found.as_ref(), &thread_tasks)
 }
 
 async fn handle(paths: &Paths, msg: &Value) -> Option<Value> {

@@ -16,7 +16,7 @@ use agentdeck_coordinator::pool::{
     select_coordinator, should_proactively_rotate,
 };
 use agentdeck_core::settings;
-use agentdeck_core::{Paths, Registry, t3, thread_state};
+use agentdeck_core::{Paths, Registry, t3, tasks, thread_state};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
@@ -263,11 +263,13 @@ fn phase_label(p: thread_state::RunPhase) -> &'static str {
 
 fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
     let threads = thread_state::list(paths);
+    let t3_root = t3::t3_root().ok();
+    let store = tasks::load_and_reconcile(paths, t3_root.as_deref())?;
     if as_json {
         let rows: Vec<Value> = threads
             .iter()
             .map(|(id, st)| {
-                let (done, total) = st.progress();
+                let (done, total) = tasks::thread_progress(&store.tasks, id);
                 json!({
                     "thread": id,
                     "project": st.project,
@@ -292,7 +294,7 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     for (id, st) in &threads {
-        let (done, total) = st.progress();
+        let (done, total) = tasks::thread_progress(&store.tasks, id);
         let sleep = st
             .sleep_until
             .as_deref()
@@ -549,13 +551,15 @@ fn grant_mandate(paths: &Paths, thread_id: &str, yes: bool) -> anyhow::Result<()
             anyhow::bail!("aborted: mandate not granted");
         }
     }
-    thread_state::grant_mandate_if_matches(paths, thread_id, &expected)?;
+    let t3_root = agentdeck_core::t3::t3_root().ok();
+    thread_state::grant_mandate_if_matches(paths, t3_root.as_deref(), thread_id, &expected)?;
     println!("granted mandate for {thread_id}");
     Ok(())
 }
 
 fn revoke_mandate(paths: &Paths, thread_id: &str) -> anyhow::Result<()> {
-    thread_state::revoke_mandate(paths, thread_id)?;
+    let t3_root = agentdeck_core::t3::t3_root().ok();
+    thread_state::revoke_mandate(paths, t3_root.as_deref(), thread_id)?;
     println!("revoked mandate for {thread_id}");
     Ok(())
 }

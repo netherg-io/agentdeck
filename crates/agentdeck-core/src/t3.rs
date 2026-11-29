@@ -13,6 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -769,6 +770,144 @@ pub fn thread_count(t3_root: &Path, id: &str) -> anyhow::Result<Option<u64>> {
         Err(e) if e.to_string().contains("no such table") => Ok(None),
         Err(e) => Err(anyhow::anyhow!("thread count query failed: {e}")),
     }
+}
+
+/// One project registered in T3 Code (`projection_projects`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct T3Project {
+    pub id: String,
+    pub title: String,
+    pub workspace_root: String,
+    pub deleted: bool,
+}
+
+/// Read-only thread metadata from T3 Code (`orchestration_v2_projection_threads`
+/// joined with `projection_projects`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadMeta {
+    pub project_id: Option<String>,
+    pub project_title: Option<String>,
+    pub title: Option<String>,
+    pub archived: bool,
+    pub deleted: bool,
+}
+
+/// List all T3 projects from `statev2.sqlite` (read-only), sorted by title.
+/// Returns `Ok(Vec::new())` when `t3_root` or the database file is absent, and
+/// returns `Err` when the database exists but cannot be opened or queried.
+pub fn try_list_projects(t3_root: Option<&Path>) -> anyhow::Result<Vec<T3Project>> {
+    let Some(root) = t3_root else {
+        return Ok(Vec::new());
+    };
+    let db = state_db(root);
+    if !db.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening T3 database {}", db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projection_projects')",
+            [],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .context("checking T3 projects table")?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, title, workspace_root, deleted_at IS NOT NULL \
+             FROM projection_projects ORDER BY title COLLATE NOCASE",
+        )
+        .context("preparing T3 projects query")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(T3Project {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                workspace_root: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                deleted: row.get::<_, i64>(3)? != 0,
+            })
+        })
+        .context("querying T3 projects")?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.context("reading T3 project row")?);
+    }
+    Ok(out)
+}
+
+/// List all T3 projects from `statev2.sqlite` (read-only), sorted by title.
+/// Returns an empty list when `t3_root` or the database is absent or unreadable.
+pub fn list_projects(t3_root: Option<&Path>) -> Vec<T3Project> {
+    try_list_projects(t3_root).unwrap_or_default()
+}
+
+/// Read-only metadata for a batch of T3 thread IDs using one SQLite connection.
+pub fn threads_meta(t3_root: Option<&Path>, ids: &[String]) -> BTreeMap<String, ThreadMeta> {
+    let mut out = BTreeMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let Some(root) = t3_root else {
+        return out;
+    };
+    let db = state_db(root);
+    if !db.exists() {
+        return out;
+    }
+    let Ok(conn) = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let projects: BTreeMap<String, String> = conn
+        .prepare("SELECT project_id, title FROM projection_projects")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT project_id, title, archived_at IS NOT NULL, deleted_at IS NOT NULL \
+         FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+    ) else {
+        return out;
+    };
+    for id in ids {
+        if out.contains_key(id) {
+            continue;
+        }
+        if let Ok((proj_id, title, archived, deleted)) = stmt.query_row([id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        }) {
+            let project_title = proj_id.as_deref().and_then(|p| projects.get(p).cloned());
+            out.insert(
+                id.clone(),
+                ThreadMeta {
+                    project_id: proj_id,
+                    project_title,
+                    title,
+                    archived,
+                    deleted,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Read-only metadata for a single T3 thread.
+pub fn thread_meta(t3_root: Option<&Path>, thread_id: &str) -> Option<ThreadMeta> {
+    threads_meta(t3_root, &[thread_id.to_string()]).remove(thread_id)
 }
 
 /// One read-only row per T3 instance.

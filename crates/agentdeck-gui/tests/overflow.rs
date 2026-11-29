@@ -7,9 +7,8 @@
 use std::path::PathBuf;
 
 use agentdeck_core::processes::{GroupKind, ProcInfo, SessionGroup};
-use agentdeck_core::thread_state::{
-    Assumption, InboxItem, Item, RunMandate, RunPhase, ThreadState,
-};
+use agentdeck_core::tasks::Task;
+use agentdeck_core::thread_state::{Assumption, InboxItem, RunMandate, RunPhase, ThreadState};
 use agentdeck_core::usage::{UsageEntry, UsageKind};
 use agentdeck_core::{Paths, PoolEntry};
 use agentdeck_gui::app::{self, Message, Page};
@@ -119,16 +118,13 @@ fn data() -> Data {
         coordinators: vec![CoordRow {
             thread: LONG_ID.into(),
             title: Some(LONG_NAME.into()),
+            project_id: Some("p-long".into()),
+            project_name: Some(LONG_NAME.into()),
+            archived: false,
+            deleted: false,
             state: ThreadState {
                 state: format!("Ship the release {LONG_NAME}"),
                 updated: "2026-11-16T09:05:00Z".into(),
-                checklist: vec![Item {
-                    id: "62".into(),
-                    title: LONG_NAME.into(),
-                    status: "running".into(),
-                    links: vec![format!("gameplay#{LONG_PATH}")],
-                    note: LONG_NAME.into(),
-                }],
                 phase: RunPhase::SleepingForQuota,
                 mandate: Some(RunMandate {
                     project: LONG_ID.into(),
@@ -160,7 +156,35 @@ fn data() -> Data {
                 ..ThreadState::default()
             },
         }],
-        backlogs: Vec::new(),
+        tasks: vec![
+            Task {
+                id: 62,
+                project_id: "p-long".into(),
+                project_name: LONG_NAME.into(),
+                title: LONG_NAME.into(),
+                pr: "PR #70".into(),
+                owner_thread: Some(LONG_ID.into()),
+                status: "running".into(),
+                links: vec![format!("gameplay#{LONG_PATH}")],
+                note: LONG_NAME.into(),
+                created: "2026-11-16T09:05:00Z".into(),
+                updated: "2026-11-16T09:05:00Z".into(),
+                ..Task::default()
+            },
+            Task {
+                id: 63,
+                project_id: "p-long".into(),
+                project_name: LONG_NAME.into(),
+                title: LONG_NAME.into(),
+                status: "backlog".into(),
+                labels: vec!["next-release".into(), "partial".into()],
+                created: "2026-11-16T09:05:00Z".into(),
+                updated: "2026-11-16T09:05:00Z".into(),
+                ..Task::default()
+            },
+        ],
+        tasks_error: None,
+        t3_projects: Vec::new(),
         reports: Vec::new(),
         processes: vec![
             SessionGroup {
@@ -436,8 +460,6 @@ fn every_page_fits_at_min_size_with_long_names() {
 
         update(&mut state, Message::SelectPage(Page::Coordinator));
         shot(&state, lang, "coordinator");
-        update(&mut state, Message::SelectPage(Page::Backlog));
-        shot(&state, lang, "backlog");
         update(
             &mut state,
             Message::Settings(settings::Msg::Approver(Box::new(
