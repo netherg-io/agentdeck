@@ -752,13 +752,14 @@ pub fn plan_hooks_enable(
                 .entry("hooks")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(hooks)?)?;
-            remove_hook(list, CLAUDE_MATCHER, &legacy_hook_command(paths, "claude"));
-            remove_hook(
-                list,
-                CLAUDE_MATCHER,
-                &standalone_hook_command(home, "claude"),
-            );
-            insert_hook(list, CLAUDE_MATCHER, &hook_command(exe, "claude"))
+            // `|`, not `||`: every step runs, and a removal alone still writes.
+            remove_hook(list, CLAUDE_MATCHER, &legacy_hook_command(paths, "claude"))
+                | remove_hook(
+                    list,
+                    CLAUDE_MATCHER,
+                    &standalone_hook_command(home, "claude"),
+                )
+                | insert_hook(list, CLAUDE_MATCHER, &hook_command(exe, "claude"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
@@ -774,9 +775,9 @@ pub fn plan_hooks_enable(
                 .entry("hooks")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(hooks)?)?;
-            remove_hook(list, CODEX_MATCHER, &legacy_hook_command(paths, "codex"));
-            remove_hook(list, CODEX_MATCHER, &standalone_hook_command(home, "codex"));
-            insert_hook(list, CODEX_MATCHER, &hook_command(exe, "codex"))
+            remove_hook(list, CODEX_MATCHER, &legacy_hook_command(paths, "codex"))
+                | remove_hook(list, CODEX_MATCHER, &standalone_hook_command(home, "codex"))
+                | insert_hook(list, CODEX_MATCHER, &hook_command(exe, "codex"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
@@ -792,9 +793,9 @@ pub fn plan_hooks_enable(
                 .entry("model-route")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(plugin)?)?;
-            remove_hook(list, AGY_MATCHER, &legacy_hook_command(paths, "agy"));
-            remove_hook(list, AGY_MATCHER, &standalone_hook_command(home, "agy"));
-            insert_hook(list, AGY_MATCHER, &hook_command(exe, "agy"))
+            remove_hook(list, AGY_MATCHER, &legacy_hook_command(paths, "agy"))
+                | remove_hook(list, AGY_MATCHER, &standalone_hook_command(home, "agy"))
+                | insert_hook(list, AGY_MATCHER, &hook_command(exe, "agy"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
