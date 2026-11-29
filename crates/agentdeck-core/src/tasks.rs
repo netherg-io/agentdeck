@@ -562,14 +562,18 @@ fn has_legacy_data(paths: &Paths) -> bool {
             if !entry.file_name().to_string_lossy().ends_with(".json") {
                 continue;
             }
-            if let Ok(bytes) = fs::read(entry.path())
-                && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && val
-                    .get("checklist")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-            {
+            // Unreadable or malformed files count as legacy data so migration
+            // runs and fails closed with the path, before any store write.
+            let Some(val) = fs::read(entry.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            else {
                 return true;
+            };
+            match val.get("checklist") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(a)) if a.is_empty() => {}
+                Some(_) => return true,
             }
         }
     }
@@ -2408,6 +2412,37 @@ mod tests {
             return_to_backlog(&paths, None, Actor::Owner, &[t.id, t.id], None).unwrap();
         assert_eq!(got.len(), 1);
         assert!(got[0].is_backlog());
+    }
+
+    #[test]
+    fn malformed_thread_alone_blocks_first_store_write() {
+        let (_dir, paths) = fx("lone-bad-thread");
+        let th = paths.state_dir.join("threads");
+        fs::create_dir_all(&th).unwrap();
+        fs::write(th.join("t-bad.json"), b"{oops").unwrap();
+        let err = format!("{:#}", ensure_migrated(&paths, None).unwrap_err());
+        assert!(err.contains("t-bad.json"), "{err}");
+        let err = add(
+            &paths,
+            None,
+            NewTask {
+                title: "x".into(),
+                project: Some("agentdeck".into()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("t-bad.json"), "{err:#}");
+        assert!(!store_file(&paths).exists());
+
+        // A malformed (non-array) checklist is detected too.
+        fs::write(th.join("t-bad.json"), br#"{"checklist": "nope"}"#).unwrap();
+        assert!(ensure_migrated(&paths, None).is_err());
+        assert!(!store_file(&paths).exists());
+
+        // An empty checklist is not legacy data.
+        fs::write(th.join("t-bad.json"), br#"{"checklist": []}"#).unwrap();
+        assert!(!migration_pending(&paths));
     }
 
     #[test]
