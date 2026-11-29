@@ -1,0 +1,29 @@
+#!/bin/bash
+# Managed by Agentdeck Approver
+set -uo pipefail
+host= reason=
+while [[ ${1:-} == --* ]]; do
+    case "$1" in
+        --host) host="${2:-}"; shift ;;
+        --reason) reason="${2:-}"; shift ;;
+        *) break ;;
+    esac
+    shift
+done
+if [[ $# != 1 || -z $reason ]]; then
+    echo "usage: agent-sudo [--host <alias>] --reason 'why' 'script'" >&2
+    exit 254
+fi
+client=/usr/local/lib/agent-approver/approve-client.py
+REQ_HOST="$host" REQ_REASON="$reason" REQ_SCRIPT="$1" /usr/bin/python3 -I -c '
+import json, os
+request = {"kind": "root", "reason": os.environ["REQ_REASON"], "script": os.environ["REQ_SCRIPT"]}
+if os.environ["REQ_HOST"]:
+    request["host"] = os.environ["REQ_HOST"]
+print(json.dumps(request))
+' | /usr/bin/python3 -I "$client" | /usr/bin/python3 -I "$client" --decode
+status=("${PIPESTATUS[@]}")
+if (( status[0] || status[1] )); then
+    exit 253
+fi
+exit "${status[2]}"

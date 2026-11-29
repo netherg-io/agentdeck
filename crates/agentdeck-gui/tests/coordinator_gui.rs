@@ -533,6 +533,7 @@ fn approver_plugin_and_settings_round_trip() {
         &ApproverSettings {
             autonomous_timeout_secs: 30,
             interactive_timeout_secs: 45,
+            judge_enabled: true,
             judge_provider: Some("openrouter".into()),
             judge_model: Some("x/y".into()),
             judge_confidence_threshold: 0.9,
@@ -582,6 +583,7 @@ fn approver_plugin_and_settings_round_trip() {
     let _ = gsettings::update(&mut sstate, paths.clone(), gsettings::load_approver(&paths));
     assert_eq!(sstate.approver.auto_timeout, "30");
     assert_eq!(sstate.approver.inter_timeout, "45");
+    assert!(sstate.approver.judge_enabled);
     assert_eq!(sstate.approver.judge, gsettings::JudgeProvider::OpenRouter);
     assert_eq!(sstate.approver.judge_model, "x/y");
     assert_eq!(sstate.approver.confidence, "0.9");
@@ -594,11 +596,18 @@ fn approver_plugin_and_settings_round_trip() {
     assert_eq!(sstate.coord.t3_endpoint, "http://127.0.0.1:9999/");
 
     // Edit through the GUI messages, save, read back from disk.
-    let _ = gsettings::update(
-        &mut sstate,
-        paths.clone(),
-        gsettings::Msg::Approver(Box::new(gsettings::ApproverMsg::AutoTimeout("31".into()))),
-    );
+    use gsettings::ApproverMsg;
+    for msg in [
+        ApproverMsg::AutoTimeout("31".into()),
+        ApproverMsg::JudgeModel("invalid unsaved draft".into()),
+        ApproverMsg::JudgeEnabled(false),
+    ] {
+        let _ = gsettings::update(
+            &mut sstate,
+            paths.clone(),
+            gsettings::Msg::Approver(Box::new(msg)),
+        );
+    }
     for out in drain(gsettings::update(
         &mut sstate,
         paths.clone(),
@@ -608,12 +617,12 @@ fn approver_plugin_and_settings_round_trip() {
             let _ = gsettings::update(&mut sstate, paths.clone(), out2);
         }
     }
-    assert_eq!(
-        settings::read_approver(&agentdeck_core::Registry::load(&paths).unwrap())
-            .unwrap()
-            .autonomous_timeout_secs,
-        31
-    );
+    let approver =
+        settings::read_approver(&agentdeck_core::Registry::load(&paths).unwrap()).unwrap();
+    assert_eq!(approver.autonomous_timeout_secs, 31);
+    assert!(!approver.judge_enabled);
+    assert_eq!(approver.judge_model.as_deref(), Some("x/y"));
+    assert_eq!(approver.remote_hosts, ["hosts.example"]);
     let _ = gsettings::update(
         &mut sstate,
         paths.clone(),
@@ -674,6 +683,10 @@ fn approver_plugin_and_settings_round_trip() {
         ui.find("1970-01-01 00:02:03 \u{B7} hosts.example")
             .expect("audit row");
         ui.find("Save").expect("approver save");
+        ui.find("All requests require manual confirmation in Telegram.")
+            .expect("judge off explanation");
+        ui.find("Load hosts").expect("host picker entry point");
+        assert!(ui.find("Policy judge provider").is_err());
     }
     for out in drain(app::update(
         &mut state,
@@ -705,6 +718,51 @@ fn approver_plugin_and_settings_round_trip() {
     }
     agentdeck_gui::i18n::set_language("en");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn approver_relay_host_editor_shows_saved_credentials_without_their_values() {
+    let _env = lock_env();
+    use agentdeck_core::approver_relay::Host;
+    use agentdeck_gui::pages::approver_hosts::{self, Msg, State};
+
+    let mut state = State::default();
+    let _ = approver_hosts::update(
+        &mut state,
+        Msg::Done(Ok(vec![Host {
+            name: "homeserver".into(),
+            endpoint: ("homeserver.example".into(), "agent".into(), 22),
+            sudo_password_set: true,
+        }])),
+    );
+    let _ = approver_hosts::update(&mut state, Msg::Select("homeserver".into()));
+    agentdeck_gui::i18n::set_language("en");
+    let mut ui = iced_test::simulator(approver_hosts::view(&state));
+    ui.find("Password saved. Enter a new password to replace it.")
+        .expect("write-only credential placeholder");
+    assert!(!format!("{:?}", Msg::Password("test-value".into())).contains("test-value"));
+    drop(ui);
+
+    for (lang, width) in [("en", 900.0), ("ru", 490.0)] {
+        agentdeck_gui::i18n::set_language(lang);
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            (width, 640.0),
+            iced::widget::container(approver_hosts::view(&state)).padding(20),
+        );
+        let shot = ui
+            .snapshot(&agentdeck_gui::style::theme(true))
+            .expect("headless SSH editor render");
+        if let Some(dir) = std::env::var_os("AGENTDECK_SHOTS") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(
+                shot.matches_image(dir.join(format!("approver_relay_{lang}.png")))
+                    .unwrap()
+            );
+        }
+    }
+    agentdeck_gui::i18n::set_language("en");
 }
 
 /// Drive an owner Grant/Revoke through `app::update` like the shell,

@@ -420,6 +420,16 @@ fn load_approver_spec(paths: &Paths) -> SupervisorState<ApproverSpec> {
             secrets_path.display()
         ));
     };
+    if !cfg.judge_enabled {
+        return SupervisorState::Active(ApproverSpec {
+            cfg,
+            bot_token,
+            owner_id,
+            judge_key: None,
+            judge_fallback: Default::default(),
+            fallback_judge_key: None,
+        });
+    }
     let judge_fallback = match agentdeck_core::settings::read_judge_fallback(&reg) {
         Ok(fb) => fb,
         Err(e) => {
@@ -500,12 +510,13 @@ fn spawn_prod_broker(paths: &Paths, spec: &ApproverSpec) -> anyhow::Result<Runni
                 None
             }
         },
-        None => {
+        None if spec.cfg.judge_enabled => {
             eprintln!(
                 "agentdeck approver: no Policy Judge API key for {provider}; all approvals will escalate to Telegram"
             );
             None
         }
+        None => None,
     };
     let judge = Arc::new(DynamicPolicyJudge { inner: inner_judge });
     let poll_tg = Arc::clone(&telegram);

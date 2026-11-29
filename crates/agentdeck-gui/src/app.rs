@@ -343,6 +343,9 @@ impl State {
 pub fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
         Message::SelectPage(page) => {
+            if state.page == Page::ApproverSettings && page != Page::ApproverSettings {
+                state.settings.approver.relay.discard_draft();
+            }
             state.page = page;
             state.pending = None;
             state.remove = None;
@@ -1329,11 +1332,21 @@ fn preview_plugin(state: &mut State, name: &str, enable: bool) {
         agentdeck_core::plugins::plan_disable(&paths, &home, &files, &exe, name)
     };
     state.pending = Some(match planned {
-        Ok(changes) => Pending {
-            name: name.to_string(),
-            enable,
-            preview: changes.iter().map(|c| c.describe()).collect(),
-        },
+        Ok(changes) => {
+            let mut preview: Vec<_> = changes.iter().map(|c| c.describe()).collect();
+            if name == agentdeck_core::plugins::PLUGIN_APPROVER {
+                preview.push(if enable {
+                    fl!(loader(), "approver-relay-enable")
+                } else {
+                    fl!(loader(), "approver-relay-disable")
+                });
+            }
+            Pending {
+                name: name.to_string(),
+                enable,
+                preview,
+            }
+        }
         Err(error) => Pending {
             name: name.to_string(),
             enable,
@@ -1355,8 +1368,14 @@ fn apply_plugin(paths: &agentdeck_core::Paths, pending: &Pending) -> Result<Stri
         agentdeck_core::plugins::plan_disable(paths, &home, &files, &exe, &pending.name)
     }
     .map_err(|e| format!("{e:#}"))?;
-    agentdeck_core::plugins::apply_all(paths, &pending.name, pending.enable, &planned)
-        .map_err(|e| format!("{e:#}"))?;
+    agentdeck_core::plugins::apply_authorized(
+        paths,
+        &home,
+        &pending.name,
+        pending.enable,
+        &planned,
+    )
+    .map_err(|e| format!("{e:#}"))?;
     agentdeck_core::plugins::sync_plugin_skills(paths, &home).map_err(|e| format!("{e:#}"))?;
     agentdeck_core::plugins::sync_managed_blocks(paths, &home).map_err(|e| format!("{e:#}"))?;
     Ok(if pending.enable {

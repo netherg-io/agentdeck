@@ -354,6 +354,44 @@ fn prompt_injection_framing_isolates_untrusted_reason_and_comments() {
 }
 
 #[tokio::test]
+async fn disabled_judge_sends_a_granted_request_to_telegram() {
+    let cfg = ApproverConfig {
+        judge_enabled: false,
+        ..Default::default()
+    };
+    let mandate = autonomous_mandate();
+    let req = sample_valid_approve_req();
+    let judge = MockJudge::allowing(0.99, "within mandate");
+    let telegram = Arc::new(MockTelegram::new());
+    let pending = PendingDecisions::new();
+    let ctx = BrokerContext {
+        config: &cfg,
+        mandate: Some(&mandate),
+        mandate_resolver: None,
+        pending: &pending,
+        audit_path: None,
+        timings: BrokerTimings::default(),
+    };
+    let approve = async {
+        telegram.wait_sent_count(1).await;
+        assert!(pending.resolve_callback(&telegram.sent_records()[0].id, CallbackAction::Approve));
+    };
+    let (decision, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            evaluate_and_wait(&req, &ctx, &judge, &telegram, std::future::pending(), None),
+            approve
+        )
+    })
+    .await
+    .expect("request reaches Telegram even with an active mandate");
+    assert_eq!(
+        decision.unwrap().outcome,
+        BrokerOutcome::Approved { secret_value: None }
+    );
+    assert_eq!(judge.call_count(), 0);
+}
+
+#[tokio::test]
 async fn opaque_approval_wire_output_is_byte_identical_between_judge_and_telegram() {
     let tmp = TempDir::new("opaque");
     let audit_path = audit_log_path(&tmp.0);

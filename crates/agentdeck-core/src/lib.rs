@@ -1,6 +1,7 @@
 //! Registry and harness adapters shared by the agentdeck CLI, GUI and daemon.
 
 pub mod agy;
+pub mod approver_relay;
 pub mod changes;
 pub mod claude;
 pub mod codex;
