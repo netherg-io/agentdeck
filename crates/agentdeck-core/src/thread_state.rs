@@ -575,13 +575,10 @@ pub fn apply_state_update(
         if let Some(mut m) = update.mandate {
             // Re-sending the same scope keeps the owner's revoke; only a
             // changed scope is a new grant request.
-            if data
+            m.revoked = data
                 .mandate
                 .as_ref()
-                .is_some_and(|old| old.revoked && old.same_scope(&m))
-            {
-                m.revoked = true;
-            }
+                .is_some_and(|old| old.revoked && old.same_scope(&m));
             data.mandate = Some(m);
         }
         // A finished or reset run never keeps a live owner grant: a later
@@ -1838,6 +1835,23 @@ mod tests {
         assert!(resend(vec!["staging".into(), "prod".into()]));
         assert!(resend(vec!["prod".into(), "staging".into()]));
         assert!(!resend(vec!["staging".into()]));
+        // A caller cannot carry `revoked: true` onto a changed scope either.
+        let s = revoke_mandate(&paths, None, "t").unwrap();
+        let mut edited = s.mandate.unwrap();
+        edited.allowed_hosts.push("qa".into());
+        let edited = set_run_meta(
+            &paths,
+            None,
+            "t",
+            Some(RunPhase::Running),
+            Some(edited),
+            None,
+            false,
+        )
+        .unwrap()
+        .mandate
+        .unwrap();
+        assert!(!edited.revoked);
         assert_eq!(
             m.allowed_hosts,
             vec!["staging".to_string(), "prod".to_string()]
