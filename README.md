@@ -179,16 +179,9 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   `/images/edits`); Gemini/GPT image models go through chat completions.
   Gateway, models and key are set in the GUI under Image generation → Settings;
   **Check** verifies both models on the gateway's public model list for free.
-- `coordinator` — the `coordinator` skill (moved here from `router`) and the
-  unified task tools of `agentdeck mcp-server`: `task_list`, `task_add`,
-  `task_claim`, `task_return` and `task_update`, backed by a single store in
-  `~/.local/state/agentdeck/coordinator/tasks.json`. Every open task lives
-  either in a project's backlog or in exactly one T3 thread's checklist;
-  closing needs the PR and merged SHA, or `done` with evidence for work that
-  has no PR (or `reject` with a reason). The GUI's Tasks page shows active
-  checklists and backlog grouped by T3 project, hides empty and completed
-  checklists by default, and writes status-change reports to
-  `coordinator/reports.jsonl` with desktop notifications. After upgrading from
+- `coordinator` — the `coordinator` skill (moved here from `router`), the
+  watchdog, the Owner Inbox, Assumptions and `coordinator_*` MCP tools, and the
+  Checklist law in the MCP `initialize` instructions. After upgrading from
   0.1.16 with `router` on, run `agentdeck plugin enable coordinator` to keep
   the skill.
 - `mcp-server` — registers `agentdeck mcp-server` (stdio MCP) in every harness
@@ -204,6 +197,18 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   in `~/.local/state/agentdeck/threads/`; they survive provider switches,
   handoffs and compaction, a fork reads its parent's state, and a new
   session gets the goal line in the server's `initialize` instructions.
+  Task tools `task_list`, `task_add`, `task_claim`, `task_return` and
+  `task_update` work without the coordinator plugin, backed by a single store
+  in `~/.local/state/agentdeck/coordinator/tasks.json`. Every open task lives
+  either in a project's backlog or in exactly one T3 thread's checklist;
+  closing needs the PR and merged SHA, or `done` with evidence for work that
+  has no PR (or `reject` with a reason). The GUI's Tasks page shows active
+  checklists and backlog grouped by T3 project, hides empty and completed
+  checklists by default, and writes status-change reports to
+  `coordinator/reports.jsonl` with desktop notifications. `quota_check`
+  reports the 5-hour and weekly quota left on T3 instances; while `router` is
+  off, an instruction block tells agents to call it before `delegate_task`.
+  `route_batch` is listed only while `router` is on.
   Disable removes the registrations and restores each harness
   file byte for byte.
 

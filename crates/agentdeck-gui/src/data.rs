@@ -94,7 +94,7 @@ pub struct Data {
     pub processes: Vec<processes::SessionGroup>,
     /// `[sync] auto_apply`: background sync applies additive drift itself.
     pub auto_apply: bool,
-    /// Coordinator threads, newest update first (coordinator plugin on).
+    /// Threads with saved state or checklist tasks, newest update first.
     pub coordinators: Vec<CoordRow>,
     /// Unified tasks across all projects (open backlog, checklists, closed).
     pub tasks: Vec<agentdeck_core::tasks::Task>,
@@ -232,7 +232,8 @@ pub fn load(paths: &Paths) -> Data {
     // Read-only /proc snapshot; gaps become dashes, never an error.
     data.processes = processes::snapshot().groups;
     data.auto_apply = agentdeck_core::sync::auto_apply_enabled(paths);
-    if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
+    // Tasks (backlog + checklists) load regardless of the coordinator plugin.
+    {
         let root = t3::t3_root().ok();
         match agentdeck_core::tasks::load_readonly(paths, root.as_deref()) {
             // An empty store with legacy data left means migration failed,

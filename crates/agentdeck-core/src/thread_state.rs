@@ -996,16 +996,24 @@ pub fn list(paths: &Paths) -> Vec<(String, ThreadState)> {
 /// Short text for MCP `initialize` instructions: the snapshot's first line
 /// (the goal), open checklist tasks, and how to get the rest. Harnesses
 /// truncate long instructions, so the full state is a tool call away instead.
-pub fn instructions(found: Option<&Found>, thread_tasks: &[crate::tasks::Task]) -> String {
+/// `coordinator`: the Checklist law is a coordinator rule, sent only while that plugin is on.
+pub fn instructions(
+    found: Option<&Found>,
+    thread_tasks: &[crate::tasks::Task],
+    coordinator: bool,
+) -> String {
     let base = "Long sessions keep their goal, scope, progress and the owner's verbatim decisions with \
         `state_read` / `state_write` (keyed by this T3 thread, kept across provider switches, handoffs \
-        and compaction). Write the snapshot at each checkpoint and every owner decision the moment it is given.\n\
-        Checklist law: every task lives either in a project backlog or in one thread's checklist. \
+        and compaction). Write the snapshot at each checkpoint and every owner decision the moment it is given.";
+    let law = "Checklist law: every task lives either in a project backlog or in one thread's checklist. \
         Keeping a checklist is optional, but once you add or claim tasks (`task_add` / `task_claim`), \
         you must keep their statuses current (`task_update`) and before finishing either close each \
         with proof (`close` {pr, sha}, `done` <evidence>, `reject` <reason>) or return it to the \
         backlog (`task_return`). Owner-side tasks without a PR can also be closed by the owner in agentdeck GUI.";
     let mut parts = vec![base.to_string()];
+    if coordinator {
+        parts.push(law.to_string());
+    }
     if let Some(f) = found {
         let goal: String = f
             .data
@@ -1140,7 +1148,9 @@ mod tests {
         assert_eq!(s.decisions[0].text, "«Подтверждаю» deploys");
         let f = read(&paths, None, "t1").unwrap().unwrap();
         assert!(f.inherited_from.is_none());
-        assert!(instructions(Some(&f), &[]).contains("First line: Goal: ship #71"));
+        assert!(instructions(Some(&f), &[], true).contains("First line: Goal: ship #71"));
+        assert!(instructions(Some(&f), &[], true).contains("Checklist law"));
+        assert!(!instructions(Some(&f), &[], false).contains("Checklist law"));
         let _ = fs::remove_dir_all(dir);
     }
 

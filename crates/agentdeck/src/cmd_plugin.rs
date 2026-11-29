@@ -76,6 +76,7 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             plugins::apply_all(paths, &name, true, &changes)?;
+            plugins::sync_managed_blocks(paths, &home)?;
             plugins::sync_plugin_skills(paths, &home)?;
             println!("enabled {name}");
             Ok(())
@@ -97,6 +98,7 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             plugins::apply_all(paths, &name, false, &changes)?;
+            plugins::sync_managed_blocks(paths, &home)?;
             plugins::sync_plugin_skills(paths, &home)?;
             println!("disabled {name} (data kept)");
             Ok(())
