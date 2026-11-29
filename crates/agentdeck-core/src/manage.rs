@@ -1119,7 +1119,7 @@ fn plan_codex_register(home: &Path, exe: &Path, on: bool) -> anyhow::Result<Vec<
 }
 
 /// Instruction block of the `mcp-server` plugin.
-pub const MCP_BLOCK: &str = "Change skills and the shared instructions only through the `agentdeck` MCP server, never by hand: one call updates every harness and keeps agentdeck's blocks intact.";
+pub const MCP_BLOCK: &str = "Change project skills stored in the project's Git repo through a normal PR. Use the `agentdeck` MCP server to change shared skills, plugin skills and the shared instructions.";
 
 #[cfg(test)]
 mod tests {
@@ -1336,6 +1336,32 @@ mod tests {
         apply_changes(&plan_jsonc(&path, text.as_bytes(), exe, false).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), orig);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn managed_mcp_block_distinguishes_project_skills() {
+        use crate::plugins::{PLUGIN_MCP_SERVER, apply_marker_block, plan_managed_blocks};
+        use crate::registry::Registry;
+
+        let (dir, paths, home) = fx("mcp-block");
+        let mut reg = Registry::default();
+        reg.plugins.insert(PLUGIN_MCP_SERVER.into(), true);
+        let file = home.join("AGENTS.md");
+        let stale = apply_marker_block("Owner rule\n", PLUGIN_MCP_SERVER, Some("Old rule."))
+            .unwrap()
+            .unwrap();
+        fs::write(&file, stale).unwrap();
+        apply_changes(&plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap()).unwrap();
+        let text = fs::read_to_string(file).unwrap();
+        let _ = fs::remove_dir_all(dir);
+
+        assert!(
+            text.contains(
+                "Change project skills stored in the project's Git repo through a normal PR."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Use the `agentdeck` MCP server to change shared skills, plugin skills and the shared instructions."), "{text}");
     }
 
     #[test]
