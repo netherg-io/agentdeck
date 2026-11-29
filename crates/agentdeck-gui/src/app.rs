@@ -402,7 +402,8 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
         },
         Message::Loaded(mut data) => {
             state.loading = false;
-            // Read-only polls only see "pending"; keep the real migration error.
+            // Read-only polls only see "pending"; keep the real
+            // migration error.
             if data.tasks_error.as_deref() == Some(data::TASKS_MIGRATION_PENDING)
                 && state.data.tasks_error.is_some()
             {

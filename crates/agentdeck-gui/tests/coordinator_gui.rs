@@ -1489,8 +1489,7 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
     {
         let mut ui = iced_test::simulator(app::view(&err_state));
         assert!(
-            ui.find("No active coordinator runs or open tasks.")
-                .is_err(),
+            ui.find("No active tasks or checklists.").is_err(),
             "corrupt tasks store must not show empty state"
         );
     }

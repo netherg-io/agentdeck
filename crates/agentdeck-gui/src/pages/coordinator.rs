@@ -742,7 +742,8 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
     }
 
     // Separate threads:
-    // - empty-checklist threads that still need owner attention (Mandate / Inbox)
+    // - empty-checklist threads that still need owner attention
+    //   (Mandate / Inbox)
     // - active checklists (non-deleted, >= 1 open task)
     // - completed checklists (non-deleted, 0 open tasks, >= 1 closed task)
     let mut attention_threads: Vec<&CoordRow> = Vec::new();

@@ -66,7 +66,8 @@ pub struct PluginRow {
     pub detail: Vec<String>,
 }
 
-/// One coordinator thread with saved state or checklist tasks, for the Tasks page.
+/// One coordinator thread with saved state or checklist tasks, for the Tasks
+/// page.
 #[derive(Debug, Clone, Default)]
 pub struct CoordRow {
     pub thread: String,
@@ -95,9 +96,10 @@ pub struct Data {
     pub auto_apply: bool,
     /// Coordinator threads, newest update first (coordinator plugin on).
     pub coordinators: Vec<CoordRow>,
-    /// Unified tasks across all projects (open backlog, checklists, and closed).
+    /// Unified tasks across all projects (open backlog, checklists, closed).
     pub tasks: Vec<agentdeck_core::tasks::Task>,
-    /// Failure while reading `coordinator/tasks.json` (kept distinct from an empty store).
+    /// Failure while reading `coordinator/tasks.json` (kept distinct from an
+    /// empty store).
     pub tasks_error: Option<String>,
     /// Active T3 projects (for project selectors and new-task form).
     pub t3_projects: Vec<agentdeck_core::t3::T3Project>,
@@ -233,7 +235,8 @@ pub fn load(paths: &Paths) -> Data {
     if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
         let root = t3::t3_root().ok();
         match agentdeck_core::tasks::load_readonly(paths, root.as_deref()) {
-            // An empty store with legacy data left means migration failed, not "no tasks".
+            // An empty store with legacy data left means migration failed,
+            // not "no tasks".
             Ok(_) if agentdeck_core::tasks::migration_pending(paths) => {
                 data.tasks_error = Some(TASKS_MIGRATION_PENDING.into());
             }
