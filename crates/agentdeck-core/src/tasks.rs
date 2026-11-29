@@ -3,7 +3,8 @@
 //! one T3 thread's checklist (`owner_thread = Some(thread_id)`).
 //!
 //! Task IDs are globally sequential (`T-1`, `T-2`, …) so moving a task across
-//! projects or referencing it from cross-project checklists never breaks its ID.
+//! projects or referencing it from cross-project checklists never breaks its
+//! ID.
 //! Projects are keyed by T3 Code's `project_id` (`projection_projects`) with a
 //! cached display title refreshed from T3 when available.
 
@@ -75,8 +76,8 @@ pub struct Task {
     /// `None` = in project backlog; `Some(tid)` = in thread `tid`'s checklist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_thread: Option<String>,
-    /// `"backlog"` when open and unclaimed; one of [`ACTIVE_STATUSES`] when open
-    /// in a checklist; `"closed"` when finished/rejected.
+    /// `"backlog"` when open and unclaimed; one of [`ACTIVE_STATUSES`] when
+    /// open in a checklist; `"closed"` when finished/rejected.
     pub status: String,
     /// One-line live note on what runs or blocks now.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -131,7 +132,8 @@ fn store_version() -> u32 {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewTask {
     pub title: String,
-    /// T3 project ID or title; defaults to `owner_thread`'s T3 project when omitted.
+    /// T3 project ID or title; defaults to `owner_thread`'s T3 project when
+    /// omitted.
     #[serde(default)]
     pub project: Option<String>,
     #[serde(default)]
@@ -149,7 +151,8 @@ pub struct NewTask {
     /// When `Some(tid)`, the task is created directly inside `tid`'s checklist.
     #[serde(default)]
     pub owner_thread: Option<String>,
-    /// Initial checklist status when `owner_thread.is_some()` (defaults to `"todo"`).
+    /// Initial checklist status when `owner_thread.is_some()` (defaults to
+    /// `"todo"`).
     #[serde(default)]
     pub status: Option<String>,
 }
@@ -172,7 +175,8 @@ pub struct TaskPatch {
     pub note: Option<String>,
     /// History line to append explicitly (besides live `note`).
     pub history_note: Option<String>,
-    /// Checklist status (`todo|running|review|blocked`), only valid while open in a checklist.
+    /// Checklist status (`todo|running|review|blocked`), only valid while open
+    /// in a checklist.
     pub status: Option<String>,
     pub close: Option<ClosePatch>,
     pub reject: Option<String>,
@@ -215,6 +219,17 @@ pub fn parse_task_id(v: &Value) -> anyhow::Result<u64> {
     anyhow::bail!("invalid task id {v}: expected integer or T-<n>");
 }
 
+/// `ids` without repeats, first occurrence order kept.
+fn unique_ids(ids: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 pub fn parse_task_ids(v: &Value) -> anyhow::Result<Vec<u64>> {
     let arr = v
         .as_array()
@@ -240,13 +255,15 @@ pub(crate) fn save_text(path: &Path, text: &str) -> anyhow::Result<()> {
     write_private(path, "tmp", text.as_bytes())
 }
 
-/// Atomic replace through a fresh 0600 temp file: task text and history stay owner-only.
+/// Atomic replace through a fresh 0600 temp file: task text and history stay
+/// owner-only.
 fn write_private(path: &Path, tmp_ext: &str, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(path.parent().expect("state file has a dir"))?;
     let tmp = path.with_extension(tmp_ext);
-    // A stale temp file could carry wider permissions; create_new needs it gone.
+    // A stale temp file could carry wider permissions; create_new needs it
+    // gone.
     let _ = fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
@@ -348,11 +365,13 @@ fn match_t3_project<'a>(projects: &'a [T3Project], query: &str) -> Option<&'a T3
     {
         return Some(p);
     }
-    // 4. Fallback to deleted T3 projects by exact title if nothing active matched
+    // 4. Fallback to deleted T3 projects by exact title if nothing active
+    // matched
     projects.iter().find(|p| p.title.eq_ignore_ascii_case(q))
 }
 
-/// Resolve a project reference (ID or name) or default to `thread_id`'s T3 project.
+/// Resolve a project reference (ID or name) or default to `thread_id`'s T3
+/// project.
 pub fn resolve_project(
     t3_root: Option<&Path>,
     requested: Option<&str>,
@@ -421,7 +440,8 @@ fn refresh_project_names(store: &mut TaskStore, t3_root: Option<&Path>) {
     }
 }
 
-/// Legacy backlog entry for one-time migration from `coordinator/backlog/*.json`.
+/// Legacy backlog entry for one-time migration from
+/// `coordinator/backlog/*.json`.
 #[derive(Debug, Default, Deserialize)]
 struct LegacyClosed {
     #[serde(default)]
@@ -556,6 +576,11 @@ fn has_legacy_data(paths: &Paths) -> bool {
     false
 }
 
+/// Legacy data is waiting for `ensure_migrated` (no `tasks.json` yet).
+pub fn migration_pending(paths: &Paths) -> bool {
+    !store_file(paths).exists() && has_legacy_data(paths)
+}
+
 /// One-time migration from `coordinator/backlog/*.json` and legacy
 /// `threads/*.json` `checklist` arrays into `coordinator/tasks.json`.
 /// Safe to call repeatedly: becomes a fast no-op once `tasks.json` exists.
@@ -591,7 +616,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
         }
     };
 
-    // Order legacy backlog files: `blockfield` first so its #1..#N IDs stay verbatim.
+    // Order legacy backlog files: `blockfield` first so its #1..#N IDs stay
+    // verbatim.
     let mut legacy_slugs: Vec<String> = fs::read_dir(&legacy_backlog_dir)
         .into_iter()
         .flatten()
@@ -763,7 +789,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
                         if task.is_closed() && task.owner_thread.is_none() && !dead {
                             task.owner_thread = Some(tid.clone());
                         } else if task.is_open() {
-                            // Closing needs PR+SHA or evidence; keep it open but record the claim.
+                            // Closing needs PR+SHA or evidence; keep it open
+                            // but record the claim.
                             let ev = if item.note.is_empty() {
                                 String::new()
                             } else {
@@ -794,7 +821,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
                                 }
                             }
                         } else {
-                            // Held or dead thread -> stays in backlog with history note.
+                            // Held or dead thread -> stays in backlog with
+                            // history note.
                             let reason = if dead {
                                 "Migrated to backlog: legacy thread was archived or deleted"
                             } else {
@@ -810,7 +838,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
             } else if !item.title.trim().is_empty() {
                 // Ad-hoc legacy checklist item with no backlog link.
                 if dead && item_is_done {
-                    // Closed items in deleted/archived threads need not bloat tasks.json.
+                    // Closed items in deleted/archived threads need not bloat
+                    // tasks.json.
                     continue;
                 }
                 let new_id = store.next_id.max(1);
@@ -926,7 +955,8 @@ pub fn load(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Result<TaskStore> 
     Ok(store)
 }
 
-/// Return open tasks belonging to deleted or archived T3 threads back to the backlog.
+/// Return open tasks belonging to deleted or archived T3 threads back to the
+/// backlog.
 pub fn reconcile_dead_threads(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Result<usize> {
     ensure_migrated(paths, t3_root)?;
     let path = store_file(paths);
@@ -985,8 +1015,9 @@ pub fn load_and_reconcile(paths: &Paths, t3_root: Option<&Path>) -> anyhow::Resu
     load(paths, t3_root)
 }
 
-/// Run `f` with the open tasks of `thread_id` while holding the task-store lock,
-/// serializing completion checks against concurrent `claim` / `add` mutations.
+/// Run `f` with the open tasks of `thread_id` while holding the task-store
+/// lock, serializing completion checks against concurrent `claim` / `add`
+/// mutations.
 /// Lock order is strictly `store_lock` -> `thread_lock`.
 pub(crate) fn with_store_lock_and_open_tasks<T>(
     paths: &Paths,
@@ -1081,7 +1112,8 @@ fn emit_report(
     Some(report)
 }
 
-/// Create a new task in either a project's backlog or directly in a thread's checklist.
+/// Create a new task in either a project's backlog or directly in a thread's
+/// checklist.
 pub fn add(
     paths: &Paths,
     t3_root: Option<&Path>,
@@ -1164,11 +1196,13 @@ pub fn add(
 }
 
 /// Result of a batch task mutation (`claim` / `return_to_backlog`):
-/// `(affected_tasks, optional_report, (done, total))` computed from the committed snapshot.
+/// `(affected_tasks, optional_report, (done, total))` computed from the
+/// committed snapshot.
 pub type BatchMutation = (Vec<Task>, Option<Report>, (usize, usize));
 
 /// Claim one or more open tasks into `thread_id`'s checklist.
-/// Returns `(claimed_tasks, optional_report, (done, total))` where `(done, total)`
+/// Returns `(claimed_tasks, optional_report, (done, total))` where `(done,
+/// total)`
 /// is computed from the committed snapshot.
 pub fn claim(
     paths: &Paths,
@@ -1181,6 +1215,7 @@ pub fn claim(
     if ids.is_empty() {
         anyhow::bail!("ids must not be empty");
     }
+    let ids = &unique_ids(ids);
     let target_status = status.unwrap_or("todo");
     validate_active_status(target_status)?;
     reconcile_dead_threads(paths, t3_root)?;
@@ -1282,8 +1317,10 @@ pub fn claim(
 /// Return one or more open tasks from a checklist back to the backlog.
 /// When `actor` is `Actor::Agent { thread_id: Some(tid) }`,
 /// tasks must belong to `tid`.
-/// Returns `(returned_tasks, optional_report, (done, total))` where `(done, total)`
-/// is computed from the committed snapshot for the actor's thread (or `(0, 0)` for Owner).
+/// Returns `(returned_tasks, optional_report, (done, total))` where `(done,
+/// total)`
+/// is computed from the committed snapshot for the actor's thread (or `(0, 0)`
+/// for Owner).
 pub fn return_to_backlog(
     paths: &Paths,
     t3_root: Option<&Path>,
@@ -1294,6 +1331,8 @@ pub fn return_to_backlog(
     if ids.is_empty() {
         anyhow::bail!("ids must not be empty");
     }
+    // A repeated id would hit the `take().expect` below on its second pass.
+    let ids = &unique_ids(ids);
     if let Some(n) = note {
         check_text(n)?;
     }
@@ -1364,7 +1403,8 @@ pub fn return_to_backlog(
     Ok((returned, last_report, progress))
 }
 
-/// Return every open task in `thread_id`'s checklist back to the backlog (owner action).
+/// Return every open task in `thread_id`'s checklist back to the backlog (owner
+/// action).
 pub fn return_all_open_for_thread(
     paths: &Paths,
     t3_root: Option<&Path>,
@@ -1639,7 +1679,8 @@ pub fn update(
                 }],
             )
         } else {
-            // Note/field updates on a checklist task still age `state` freshness
+            // Note/field updates on a checklist task still age `state`
+            // freshness
             // without emitting a desktop status-change report.
             let _ = thread_state::bump_checklist_updates(paths, t3_root, tid);
             None
@@ -2042,7 +2083,8 @@ mod tests {
         assert!(held.is_backlog());
         assert!(held.labels.contains(&"deferred".to_string()));
 
-        // A done checklist item cannot close an open backlog task, but leaves a trace.
+        // A done checklist item cannot close an open backlog task, but leaves a
+        // trace.
         let ad2 = store.tasks.iter().find(|t| t.title == "AD task 2").unwrap();
         assert!(ad2.is_backlog());
         assert!(
@@ -2116,7 +2158,8 @@ mod tests {
         .unwrap();
         assert_eq!(closed.closed.as_ref().unwrap().sha, "abcdef1");
 
-        // Rejecting or re-closing without reopening must fail and keep the original PR+SHA.
+        // Rejecting or re-closing without reopening must fail and keep the
+        // original PR+SHA.
         let err = update(
             &paths,
             None,
@@ -2203,7 +2246,8 @@ mod tests {
         assert!(ro.tasks.is_empty());
         assert!(!store_file(&paths).exists());
 
-        // Real load fails with an error identifying the malformed file and leaves thread intact.
+        // Real load fails with an error identifying the malformed file and
+        // leaves thread intact.
         let err = load(&paths, None).unwrap_err().to_string();
         assert!(err.contains("broken.json"), "{err}");
         assert!(!store_file(&paths).exists());
@@ -2213,7 +2257,8 @@ mod tests {
 
         fs::remove_file(bl_dir.join("broken.json")).unwrap();
 
-        // Unreadable thread JSON or a malformed checklist aborts before tasks.json is written.
+        // Unreadable thread JSON or a malformed checklist aborts before
+        // tasks.json is written.
         fs::write(th_dir.join("t-bad.json"), b"{oops").unwrap();
         let err = format!("{:#}", load(&paths, None).unwrap_err());
         assert!(err.contains("t-bad.json"), "{err}");
@@ -2232,7 +2277,8 @@ mod tests {
         fs::remove_file(th_dir.join("t-bad.json")).unwrap();
 
         // Refresh remaps slug-keyed tasks once T3 projects become available.
-        // Corrupt T3 DB must abort migration instead of silently falling back to slugs.
+        // Corrupt T3 DB must abort migration instead of silently falling back
+        // to slugs.
         let bad_t3 = dir.join("bad-t3");
         fs::create_dir_all(bad_t3.join("userdata")).unwrap();
         fs::write(bad_t3.join("userdata/statev2.sqlite"), b"not a sqlite db").unwrap();
@@ -2337,6 +2383,43 @@ mod tests {
             fs::metadata(&q).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_panic_or_double_count() {
+        let (_dir, paths) = fx("dup-ids");
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Dup".into(),
+                project: Some("agentdeck".into()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap();
+        let (got, _, prog) = claim(&paths, None, "t-1", &[t.id, t.id], None, false).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(prog, (0, 1));
+        let (got, _, _) =
+            return_to_backlog(&paths, None, Actor::Owner, &[t.id, t.id], None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].is_backlog());
+    }
+
+    #[test]
+    fn migration_pending_until_tasks_json_exists() {
+        let (_dir, paths) = fx("pending");
+        assert!(!migration_pending(&paths));
+        let bl = paths.state_dir.join("coordinator/backlog");
+        fs::create_dir_all(&bl).unwrap();
+        fs::write(bl.join("x.json"), b"{bad").unwrap();
+        assert!(migration_pending(&paths));
+        assert!(ensure_migrated(&paths, None).is_err());
+        assert!(migration_pending(&paths));
+        fs::write(bl.join("x.json"), br#"{"next_id": 1, "items": []}"#).unwrap();
+        ensure_migrated(&paths, None).unwrap();
+        assert!(!migration_pending(&paths));
     }
 
     #[test]

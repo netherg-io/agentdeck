@@ -178,7 +178,12 @@ fn load_initial_data(paths: agentdeck_core::Paths) -> Task<Message> {
                             .map(|e| format!("tasks: {e:#}"))
                     });
                 let mut loaded = data::load(&paths);
-                if loaded.tasks_error.is_none() {
+                if migrate_err.is_some()
+                    && matches!(
+                        loaded.tasks_error.as_deref(),
+                        None | Some(data::TASKS_MIGRATION_PENDING)
+                    )
+                {
                     loaded.tasks_error = migrate_err;
                 }
                 loaded
@@ -395,8 +400,14 @@ pub fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             _ => Task::none(),
         },
-        Message::Loaded(data) => {
+        Message::Loaded(mut data) => {
             state.loading = false;
+            // Read-only polls only see "pending"; keep the real migration error.
+            if data.tasks_error.as_deref() == Some(data::TASKS_MIGRATION_PENDING)
+                && state.data.tasks_error.is_some()
+            {
+                data.tasks_error = state.data.tasks_error.take();
+            }
             state.data = data;
             Task::none()
         }

@@ -1497,3 +1497,49 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A startup migration failure stays visible across read-only polls, which
+/// never create `tasks.json` themselves.
+#[test]
+fn poll_keeps_migration_error_and_stays_read_only() {
+    let _env = lock_env();
+    let (paths, dir) = test_env("migrate-err");
+    let bl = paths.state_dir.join("coordinator/backlog");
+    std::fs::create_dir_all(&bl).unwrap();
+    std::fs::write(bl.join("broken.json"), b"{bad").unwrap();
+
+    let polled = agentdeck_gui::data::load(&paths);
+    assert_eq!(
+        polled.tasks_error.as_deref(),
+        Some(agentdeck_gui::data::TASKS_MIGRATION_PENDING)
+    );
+    let mut startup = polled.clone();
+    startup.tasks_error = Some("tasks: decode broken.json".into());
+    let mut state = app::State::for_tests(paths.clone(), startup);
+    let _ = app::update(&mut state, Message::SelectPage(Page::Coordinator));
+    let _ = app::update(&mut state, Message::Loaded(polled));
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        ui.find("tasks: decode broken.json")
+            .expect("startup migration error survives the poll");
+    }
+    assert!(!paths.state_dir.join("coordinator/tasks.json").exists());
+
+    // Once migration succeeds, polling clears the error.
+    std::fs::write(bl.join("broken.json"), br#"{"next_id": 1, "items": []}"#).unwrap();
+    tasks::ensure_migrated(&paths, None).unwrap();
+    let _ = app::update(
+        &mut state,
+        Message::Loaded(agentdeck_gui::data::load(&paths)),
+    );
+    {
+        let mut ui = iced_test::simulator(app::view(&state));
+        assert!(ui.find("tasks: decode broken.json").is_err());
+        assert!(
+            ui.find(agentdeck_gui::data::TASKS_MIGRATION_PENDING)
+                .is_err()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

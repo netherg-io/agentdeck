@@ -152,6 +152,10 @@ fn quotas_for(
 }
 
 /// Load everything the Instances page shows. Never fails: gaps become dashes.
+/// `tasks_error` while legacy tasks are not migrated; the GUI keeps the
+/// startup migration error over it.
+pub const TASKS_MIGRATION_PENDING: &str = "tasks: legacy tasks are not migrated yet";
+
 pub fn load(paths: &Paths) -> Data {
     let registry = match Registry::load(paths) {
         Ok(registry) => registry,
@@ -229,6 +233,10 @@ pub fn load(paths: &Paths) -> Data {
     if plugins::plugin_enabled(&registry, plugins::PLUGIN_COORDINATOR) {
         let root = t3::t3_root().ok();
         match agentdeck_core::tasks::load_readonly(paths, root.as_deref()) {
+            // An empty store with legacy data left means migration failed, not "no tasks".
+            Ok(_) if agentdeck_core::tasks::migration_pending(paths) => {
+                data.tasks_error = Some(TASKS_MIGRATION_PENDING.into());
+            }
             Ok(store) => data.tasks = store.tasks,
             Err(e) => data.tasks_error = Some(format!("tasks: {e:#}")),
         }
