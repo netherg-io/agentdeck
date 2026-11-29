@@ -115,6 +115,19 @@ pub struct RunMandate {
     pub revoked: bool,
 }
 
+impl RunMandate {
+    /// Same scope (everything except the grant and revoke flags).
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.project == other.project
+            && self.allowed_hosts == other.allowed_hosts
+            && self.allowed_apps == other.allowed_apps
+            && self.allow_releases == other.allow_releases
+            && self.fix_forward_max == other.fix_forward_max
+            && self.review_rounds_max == other.review_rounds_max
+            && self.notes == other.notes
+    }
+}
+
 impl Default for RunMandate {
     fn default() -> Self {
         Self {
@@ -553,7 +566,16 @@ pub fn apply_state_update(
         if let Some(p) = update.phase {
             data.phase = p;
         }
-        if let Some(m) = update.mandate {
+        if let Some(mut m) = update.mandate {
+            // Re-sending the same scope keeps the owner's revoke; only a
+            // changed scope is a new grant request.
+            if data
+                .mandate
+                .as_ref()
+                .is_some_and(|old| old.revoked && old.same_scope(&m))
+            {
+                m.revoked = true;
+            }
             data.mandate = Some(m);
         }
         // A finished or reset run never keeps a live owner grant: a later
@@ -619,14 +641,7 @@ pub fn grant_mandate_if_matches(
         if data.phase == RunPhase::Completed {
             anyhow::bail!("thread {thread_id:?} is completed: start a new run instead");
         }
-        if m.project != expected.project
-            || m.allowed_hosts != expected.allowed_hosts
-            || m.allowed_apps != expected.allowed_apps
-            || m.allow_releases != expected.allow_releases
-            || m.fix_forward_max != expected.fix_forward_max
-            || m.review_rounds_max != expected.review_rounds_max
-            || m.notes != expected.notes
-        {
+        if !m.same_scope(expected) {
             anyhow::bail!(
                 "thread {thread_id:?} mandate changed since it was shown: re-check before granting"
             );
@@ -1793,6 +1808,28 @@ mod tests {
         let m = s.mandate.unwrap();
         assert!(!m.owner_granted);
         assert!(m.revoked);
+        // Re-sending the same scope keeps the revoke; a new scope is a new request.
+        let resend = |hosts: Vec<String>| {
+            set_run_meta(
+                &paths,
+                None,
+                "t",
+                Some(RunPhase::Running),
+                Some(RunMandate {
+                    owner_granted: false,
+                    allowed_hosts: hosts,
+                    ..granted_mandate()
+                }),
+                None,
+                false,
+            )
+            .unwrap()
+            .mandate
+            .unwrap()
+            .revoked
+        };
+        assert!(resend(vec!["staging".into(), "prod".into()]));
+        assert!(!resend(vec!["staging".into()]));
         assert_eq!(
             m.allowed_hosts,
             vec!["staging".to_string(), "prod".to_string()]

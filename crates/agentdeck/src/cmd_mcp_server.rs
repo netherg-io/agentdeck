@@ -638,6 +638,7 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 Some(v) => {
                     let mut m: thread_state::RunMandate = serde_json::from_value(v.clone())?;
                     m.owner_granted = false;
+                    // Core keeps an owner revoke when the scope is unchanged.
                     m.revoked = false;
                     Some(m)
                 }
