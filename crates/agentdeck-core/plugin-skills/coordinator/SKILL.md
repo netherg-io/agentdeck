@@ -104,7 +104,7 @@ Run **Intake**, then the **Autonomous Run** to completion, then write the **Run 
   reviewer gets only the delta since the previous reviewed head and the round-1 findings list.
   After two rounds in one thread, restart from the reports.
 - If must-fix findings remain after round 2, hand the whole task to a strong model. Give the
-  original implementer no further FIX rounds.
+  original implementer no further FIX rounds; the strong model's head gets a fresh review cap.
 - Verify cheaply before merging or reporting: `git fetch`, `rev-parse`, `merge-base --is-ancestor`,
   `diff --stat`, cited lines, `--porcelain`. Read the review bot's summary on the head SHA; each
   [critical]/[major] is fixed or answered.
