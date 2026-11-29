@@ -32,6 +32,12 @@ pub fn t3_root() -> anyhow::Result<PathBuf> {
     Ok(home.join(".t3"))
 }
 
+pub(crate) fn t3_root_for_home(home: &Path) -> PathBuf {
+    std::env::var_os("AGENTDECK_T3_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".t3"))
+}
+
 pub fn settings_file(t3_root: &Path) -> PathBuf {
     t3_root.join("userdata/settings.json")
 }
@@ -609,6 +615,37 @@ pub fn antigravity_profile_dir(t3_root: &Path, id: &str) -> anyhow::Result<PathB
     use sha2::Digest;
     let hash = format!("{:x}", sha2::Sha256::digest(id.as_bytes()));
     Ok(t3_root.join("userdata/providers/antigravity").join(hash))
+}
+
+/// MCP targets for configured ACP instances, including profiles T3 has yet to start.
+pub(crate) fn antigravity_mcp_configs(t3_root: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let raw = match fs::read(settings_file(t3_root)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("cannot read T3 settings.json"),
+    };
+    let settings = parse_settings_strict(&raw)?;
+    let Some(instances) = settings.get("providerInstances").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    instances
+        .iter()
+        .filter(|(_, instance)| {
+            instance.get("driver").and_then(Value::as_str) == Some("antigravity")
+        })
+        .map(|(id, _)| {
+            let profile = antigravity_profile_dir(t3_root, id)?;
+            let config = profile.join("config/mcp_config.json");
+            let legacy = profile.join("antigravity-acp/mcp_config.json");
+            // ACP migrates the old file when the current one is absent or empty.
+            let path = if legacy.is_file() && fs::metadata(&config).map_or(true, |m| m.len() == 0) {
+                legacy
+            } else {
+                config
+            };
+            Ok((id.clone(), path))
+        })
+        .collect()
 }
 
 /// Read an Antigravity instance's enabled flag, auth method (default

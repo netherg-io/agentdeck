@@ -57,6 +57,13 @@ impl Change {
                     Some(prev) if prev == contents => {
                         format!("write {} (unchanged)", path.display())
                     }
+                    Some(_)
+                        if path.file_name().is_some_and(|name| {
+                            name == "mcp_config.json" || name == "mcp-server-originals.json"
+                        }) =>
+                    {
+                        format!("write {} (MCP config)", path.display())
+                    }
                     Some(prev) => describe_diff(path, prev, contents),
                 };
                 match backup {

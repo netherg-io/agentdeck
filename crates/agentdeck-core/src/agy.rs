@@ -11,7 +11,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 /// Printed by `agentdeck login` for agy instances (no CLI login exists).
 pub const LOGIN_HINT: &str =
@@ -20,6 +22,30 @@ pub const LOGIN_HINT: &str =
 /// The login dir holding `~/.gemini` for a registry home.
 pub fn gemini_home(home: &Path) -> PathBuf {
     home.join(".gemini")
+}
+
+pub(crate) fn parse_mcp_config(bytes: &[u8]) -> anyhow::Result<Value> {
+    let config: Value = if bytes.iter().all(u8::is_ascii_whitespace) {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_slice(bytes)?
+    };
+    anyhow::ensure!(
+        config.is_object() && config.get("mcpServers").is_none_or(Value::is_object),
+        "MCP config and its mcpServers section must be objects"
+    );
+    Ok(config)
+}
+
+pub(crate) fn read_mcp_config(path: &Path) -> anyhow::Result<(Option<Vec<u8>>, Value)> {
+    let old = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let config = parse_mcp_config(old.as_deref().unwrap_or_default())
+        .with_context(|| format!("invalid MCP config {}", path.display()))?;
+    Ok((old, config))
 }
 
 #[derive(Debug, Clone, Serialize)]

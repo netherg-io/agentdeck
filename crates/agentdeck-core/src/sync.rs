@@ -197,7 +197,8 @@ pub fn restore_blocks(paths: &Paths, home: &Path) -> anyhow::Result<Vec<Change>>
     Ok(changes)
 }
 
-/// Gather global instruction drift, registry instance drift (Claude + Codex),
+/// Gather global instruction, registry instance (Claude + Codex), and T3
+/// Antigravity MCP drift,
 /// and T3 registry updates waiting to be applied (newly added enabled instances
 /// and T3 displayName renames, both Additive). T3 provider-instance envelopes
 /// (enabled/config) stay explicit (`t3 sync`), never Drift, so they contribute
@@ -225,6 +226,22 @@ pub fn gather(paths: &Paths, home: &Path, t3_root: Option<&Path>) -> anyhow::Res
             }
             // Managed later (M7); background sync only watches Claude/Codex.
             crate::Harness::Opencode | crate::Harness::Agy => {}
+        }
+    }
+    if let Some(root) = t3_root {
+        let canonical = shared::canonical_mcp_servers(home).unwrap_or_default();
+        if (crate::plugins::plugin_enabled(&reg, crate::plugins::PLUGIN_MCP_SERVER)
+            || canonical.contains_key(crate::manage::SERVER_NAME))
+            && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
+        {
+            let expected = shared::antigravity_mcp_entry(&canonical);
+            for (id, path) in configs {
+                if let Some(detail) = shared::antigravity_mcp_issue(&path, expected.as_ref()) {
+                    let mut item = SyncItem::new(&id, "agy", ItemKind::Decision, detail);
+                    item.path = Some(path);
+                    out.push(item);
+                }
+            }
         }
     }
     if let Some(root) = t3_root
