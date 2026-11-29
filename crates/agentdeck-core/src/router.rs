@@ -502,10 +502,11 @@ fn insert_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
         .unwrap();
     let hooks = entry.get_mut("hooks").and_then(|h| h.as_array_mut());
     let Some(hooks) = hooks else { return false };
-    if hooks
-        .iter()
-        .any(|h| h.get("command").and_then(|c| c.as_str()) == Some(command))
-    {
+    if hooks.iter().any(|h| {
+        h.get("command")
+            .and_then(|c| c.as_str())
+            .is_some_and(|c| same_hook_command(c, command))
+    }) {
         return false;
     }
     hooks.push(serde_json::json!({"type": "command", "command": command, "timeout": 60}));
@@ -716,9 +717,22 @@ fn claude_hook_targets(home: &Path, paths: &Paths, exe: &Path) -> Vec<PathBuf> {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(".claude-"))
             .map(|e| e.path().join("settings.json"))
+            // A profile whose hook is ours (same_hook_command: canonical binary
+            // path), never one that only runs another install's hook.
             .filter(|p| {
-                std::fs::read_to_string(p)
-                    .is_ok_and(|t| commands.iter().any(|c| t.contains(c.as_str())))
+                std::fs::read(p)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| {
+                        v.pointer("/hooks/PreToolUse")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.get("hooks").and_then(Value::as_array))
+                            .flatten()
+                            .filter_map(|h| h.get("command").and_then(Value::as_str))
+                            .any(|c| commands.iter().any(|ours| same_hook_command(c, ours)))
+                    })
             })
             .collect();
         dirs.sort();
@@ -747,13 +761,14 @@ pub fn plan_hooks_enable(
                 .entry("hooks")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(hooks)?)?;
-            remove_hook(list, CLAUDE_MATCHER, &legacy_hook_command(paths, "claude"));
-            remove_hook(
-                list,
-                CLAUDE_MATCHER,
-                &standalone_hook_command(home, "claude"),
-            );
-            insert_hook(list, CLAUDE_MATCHER, &hook_command(exe, "claude"))
+            // `|`, not `||`: every step runs, and a removal alone still writes.
+            remove_hook(list, CLAUDE_MATCHER, &legacy_hook_command(paths, "claude"))
+                | remove_hook(
+                    list,
+                    CLAUDE_MATCHER,
+                    &standalone_hook_command(home, "claude"),
+                )
+                | insert_hook(list, CLAUDE_MATCHER, &hook_command(exe, "claude"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
@@ -769,9 +784,9 @@ pub fn plan_hooks_enable(
                 .entry("hooks")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(hooks)?)?;
-            remove_hook(list, CODEX_MATCHER, &legacy_hook_command(paths, "codex"));
-            remove_hook(list, CODEX_MATCHER, &standalone_hook_command(home, "codex"));
-            insert_hook(list, CODEX_MATCHER, &hook_command(exe, "codex"))
+            remove_hook(list, CODEX_MATCHER, &legacy_hook_command(paths, "codex"))
+                | remove_hook(list, CODEX_MATCHER, &standalone_hook_command(home, "codex"))
+                | insert_hook(list, CODEX_MATCHER, &hook_command(exe, "codex"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
@@ -787,9 +802,9 @@ pub fn plan_hooks_enable(
                 .entry("model-route")
                 .or_insert_with(|| Value::Object(Map::new()));
             let list = pretool_array(object(plugin)?)?;
-            remove_hook(list, AGY_MATCHER, &legacy_hook_command(paths, "agy"));
-            remove_hook(list, AGY_MATCHER, &standalone_hook_command(home, "agy"));
-            insert_hook(list, AGY_MATCHER, &hook_command(exe, "agy"))
+            remove_hook(list, AGY_MATCHER, &legacy_hook_command(paths, "agy"))
+                | remove_hook(list, AGY_MATCHER, &standalone_hook_command(home, "agy"))
+                | insert_hook(list, AGY_MATCHER, &hook_command(exe, "agy"))
         };
         if changed {
             changes.extend(write_json_change(path, old, &v, state_dir));
@@ -1487,19 +1502,42 @@ mod tests {
         std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
         let linked = hook_command(&home.join("link/agentdeck"), "claude");
         let settings = home.join(".claude/settings.json");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let second = home.join(".claude-second/settings.json");
         let v = serde_json::json!({"hooks": {"PreToolUse": [
             {"matcher": CLAUDE_MATCHER, "hooks": [{"type": "command", "command": linked}]}
         ]}});
-        std::fs::write(&settings, v.to_string()).unwrap();
+        for f in [&settings, &second] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, v.to_string()).unwrap();
+        }
+        let mut list = v["hooks"]["PreToolUse"].as_array().unwrap().clone();
+        assert!(
+            !insert_hook(&mut list, CLAUDE_MATCHER, &hook_command(&exe, "claude")),
+            "no duplicate of a linked hook"
+        );
         assert!(
             hooks_present(&home, &exe)[0],
             "status sees the linked hook as ours"
         );
         let changes = plan_hooks_disable(&home, &paths, &exe, &paths.state_dir).unwrap();
         crate::changes::apply_changes(&changes).unwrap();
-        let text = std::fs::read_to_string(&settings).unwrap();
-        assert!(!text.contains("route hook"), "{text}");
+        for f in [&settings, &second] {
+            let text = std::fs::read_to_string(f).unwrap();
+            assert!(!text.contains("route hook"), "{}: {text}", f.display());
+        }
+        // A profile that only runs another install's hook is not a target.
+        let other = home.join(".claude-other/settings.json");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        let foreign = hook_command(&home.join("elsewhere/agentdeck"), "claude");
+        std::fs::write(
+            &other,
+            serde_json::json!({"hooks": {"PreToolUse": [
+                {"matcher": CLAUDE_MATCHER, "hooks": [{"type": "command", "command": foreign}]}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!claude_hook_targets(&home, &paths, &exe).contains(&other));
         assert!(
             plan_hooks_disable(&home, &paths, &exe, &paths.state_dir)
                 .unwrap()
