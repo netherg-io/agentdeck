@@ -16,7 +16,7 @@ const ACTIVE_AGENTS_SQL: &str = "
         WHERE v.status = 'running' AND p.status = 'active' AND (s.status IS NULL OR s.status = 'ready')
       ), unmatched_runs AS (
         SELECT r.run_id AS id, r.provider_instance_id AS provider, r.thread_id, r.status,
-          ROW_NUMBER() OVER (PARTITION BY r.thread_id ORDER BY r.status = 'queued', r.ordinal, r.run_id) AS position,
+          ROW_NUMBER() OVER (PARTITION BY r.thread_id ORDER BY r.status = 'queued', {RUN_ORDER}, r.run_id) AS position,
           CASE WHEN r.status = 'waiting'
             THEN COALESCE(s.model, json_extract(r.payload_json, '$.modelSelection.model'))
             ELSE COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), s.model) END AS model
@@ -76,7 +76,15 @@ pub fn read_active_agents(file: &std::path::Path) -> AgentLoad {
         return unknown();
     }
     let agents = (|| {
-        let mut stmt = db.prepare(ACTIVE_AGENTS_SQL)?;
+        // Older T3 schemas have no run `ordinal`; insertion order is the fallback.
+        let has_ordinal: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_runs') \
+             WHERE name = 'ordinal')",
+            [],
+            |r| r.get(0),
+        )?;
+        let order = if has_ordinal { "r.ordinal" } else { "r.rowid" };
+        let mut stmt = db.prepare(&ACTIVE_AGENTS_SQL.replace("{RUN_ORDER}", order))?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveAgent {
                 id: row.get::<_, String>(0)?,
@@ -471,6 +479,32 @@ mod legacy_suite_tests {
         run_id TEXT NOT NULL, attempt_ordinal INTEGER NOT NULL, root_node_id TEXT NOT NULL, provider TEXT NOT NULL,
         provider_thread_id TEXT NOT NULL, provider_turn_id TEXT, status TEXT NOT NULL, payload_json TEXT NOT NULL,
         provider_instance_id TEXT);";
+
+    #[test]
+    fn active_agents_load_without_run_ordinal_column() {
+        let dir = std::env::temp_dir().join(format!("router-load-noord-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.sqlite");
+        let _ = std::fs::remove_file(&file);
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(&SCHEMA.replace(
+            " ordinal INTEGER NOT NULL,\n        provider TEXT NOT NULL, provider_thread_id",
+            "\n        provider TEXT NOT NULL, provider_thread_id",
+        ))
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_runs
+             (run_id, thread_id, provider, status, requested_at, payload_json, provider_instance_id)
+             VALUES ('a', 'idle', 'codex', 'queued', '', '{}', 'codex'),
+                    ('b', 'idle', 'codex', 'queued', '', '{}', 'codex');",
+        )
+        .unwrap();
+        drop(db);
+        let load = read_active_agents(&file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(load.known, "{:?}", load.note);
+        assert_eq!(load.agents.len(), 1, "{:?}", load.agents);
+    }
 
     #[test]
     fn active_agent_matrix_counts_only_dispatchable_queued_runs() {
