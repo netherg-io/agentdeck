@@ -269,6 +269,9 @@ fn mandate_block<'a>(
     let mut col = column![st::caption(fl!(loader(), "coord-mandate"))].spacing(4);
     let (state, tone) = if m.owner_granted {
         (fl!(loader(), "coord-mandate-granted"), st::Tone::Ok)
+    } else if m.revoked {
+        // Not a pending request; Grant stays available to undo the revoke.
+        (fl!(loader(), "coord-mandate-revoked"), st::Tone::Neutral)
     } else {
         (fl!(loader(), "coord-mandate-pending"), st::Tone::Warn)
     };

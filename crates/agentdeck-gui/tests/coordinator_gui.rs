@@ -1448,6 +1448,27 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
             .expect("inbox card is unaffected");
     }
 
+    // A revoked mandate on a thread that stays listed (open inbox) reads as
+    // revoked, not as a pending request.
+    thread_state::inbox_add(
+        &paths,
+        None,
+        "t-granted",
+        NewInboxItem {
+            id: None,
+            title: "Revoked run question".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    {
+        let mut listed = app::State::for_tests(paths.clone(), agentdeck_gui::data::load(&paths));
+        let _ = app::update(&mut listed, Message::SelectPage(Page::Coordinator));
+        let mut ui = iced_test::simulator(app::view(&listed));
+        ui.find("Revoked").expect("revoked status shown");
+        assert!(ui.find("Not granted").is_err());
+    }
+
     // Add form preserves user input and displays error inline when save fails.
     let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::OpenAdd));
     let _ = app::update(
