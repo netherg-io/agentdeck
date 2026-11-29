@@ -1432,6 +1432,22 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
             .expect("open inbox on all-closed thread must stay visible");
     }
 
+    // Once revoked, the taskless thread is no pending grant request: it leaves
+    // the attention list instead of flipping to "Grant mandate".
+    thread_state::revoke_mandate(&paths, None, "t-granted").unwrap();
+    {
+        let mut revoked = app::State::for_tests(paths.clone(), agentdeck_gui::data::load(&paths));
+        let _ = app::update(&mut revoked, Message::SelectPage(Page::Coordinator));
+        let mut ui = iced_test::simulator(app::view(&revoked));
+        assert!(ui.find("Revoke mandate").is_err());
+        assert!(
+            ui.find("Grant mandate").is_err(),
+            "revoked mandate must not come back as a grant request"
+        );
+        ui.find("Need owner review")
+            .expect("inbox card is unaffected");
+    }
+
     // Add form preserves user input and displays error inline when save fails.
     let _ = app::update(&mut state, Message::Tasks(gcoord::Msg::OpenAdd));
     let _ = app::update(

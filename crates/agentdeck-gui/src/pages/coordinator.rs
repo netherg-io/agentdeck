@@ -720,11 +720,11 @@ fn needs_attention(c: &CoordRow) -> bool {
     if c.deleted {
         return false;
     }
-    let actionable_mandate = c
-        .state
-        .mandate
-        .as_ref()
-        .is_some_and(|m| m.owner_granted || !matches!(c.state.phase, RunPhase::Completed));
+    // A granted mandate stays revocable; an ungranted one is a pending
+    // request unless the owner revoked it or the run completed.
+    let actionable_mandate = c.state.mandate.as_ref().is_some_and(|m| {
+        m.owner_granted || (!m.revoked && !matches!(c.state.phase, RunPhase::Completed))
+    });
     actionable_mandate || c.state.open_inbox_count() > 0
 }
 

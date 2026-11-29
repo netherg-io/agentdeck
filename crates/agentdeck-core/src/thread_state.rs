@@ -109,6 +109,10 @@ pub struct RunMandate {
     /// and never settable as a trusted grant through ordinary state writes.
     #[serde(default)]
     pub owner_granted: bool,
+    /// Set by the owner's Revoke: the mandate is no longer a pending grant
+    /// request. Cleared by Grant; a new mandate write starts a new request.
+    #[serde(default)]
+    pub revoked: bool,
 }
 
 impl Default for RunMandate {
@@ -123,6 +127,7 @@ impl Default for RunMandate {
             notes: String::new(),
             granted_at: String::new(),
             owner_granted: false,
+            revoked: false,
         }
     }
 }
@@ -627,6 +632,7 @@ pub fn grant_mandate_if_matches(
             );
         }
         m.owner_granted = true;
+        m.revoked = false;
         Ok(())
     })
 }
@@ -644,6 +650,7 @@ pub fn revoke_mandate(
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("thread {thread_id:?} has no mandate to revoke"))?;
         m.owner_granted = false;
+        m.revoked = true;
         Ok(())
     })
 }
@@ -1781,10 +1788,11 @@ mod tests {
         )
         .unwrap();
         assert!(grant_mandate_if_matches(&paths, None, "t", &shown).is_err());
-        // Revoke clears only the flag.
+        // Revoke clears only the grant and marks the mandate revoked.
         let s = revoke_mandate(&paths, None, "t").unwrap();
         let m = s.mandate.unwrap();
         assert!(!m.owner_granted);
+        assert!(m.revoked);
         assert_eq!(
             m.allowed_hosts,
             vec!["staging".to_string(), "prod".to_string()]
