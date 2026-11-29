@@ -737,7 +737,7 @@ enum Shape {
     OpenCode,
 }
 
-fn json_targets(paths: &Paths, home: &Path) -> Vec<(PathBuf, Shape)> {
+fn json_targets(paths: &Paths, home: &Path) -> anyhow::Result<Vec<(PathBuf, Shape)>> {
     let mut out = vec![(home.join(".claude.json"), Shape::Claude)];
     // Registered secondaries plus any other `~/.claude-*` profile, like the
     // skill and hook targets.
@@ -762,7 +762,13 @@ fn json_targets(paths: &Paths, home: &Path) -> Vec<(PathBuf, Shape)> {
         .find(|p| p.is_file())
         .unwrap_or_else(|| oc.join("opencode.json"));
     out.push((file, Shape::OpenCode));
-    out
+    out.retain(|(path, _)| path.parent().is_some_and(Path::is_dir));
+    out.extend(
+        crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))?
+            .into_iter()
+            .map(|(_, path)| (path, Shape::Agy)),
+    );
+    Ok(out)
 }
 
 fn originals_path(paths: &Paths) -> PathBuf {
@@ -817,17 +823,25 @@ pub fn plan_register(
     let mut notes = Vec::new();
     let mut originals = read_originals(paths);
     let before = originals.clone();
-    for (path, shape) in json_targets(paths, home) {
-        if !path.parent().is_some_and(Path::is_dir) {
-            continue; // harness not installed
-        }
-        let old = fs::read(&path).ok();
+    for (path, shape) in json_targets(paths, home)? {
+        let (old, agy_config) = if shape == Shape::Agy {
+            match crate::agy::read_mcp_config(&path) {
+                Ok((old, config)) => (old, Some(config)),
+                Err(error) => {
+                    notes.push(error.to_string());
+                    continue;
+                }
+            }
+        } else {
+            (fs::read(&path).ok(), None)
+        };
         if old.is_none() && shape == Shape::Claude {
             continue; // never create an account file
         }
-        let mut v: Value = match &old {
-            None => Value::Object(Map::new()),
-            Some(b) => match serde_json::from_slice(b) {
+        let mut v: Value = match (agy_config, &old) {
+            (Some(config), _) => config,
+            (None, None) => Value::Object(Map::new()),
+            (None, Some(b)) => match serde_json::from_slice(b) {
                 Ok(v) => v,
                 Err(_) if shape == Shape::OpenCode => {
                     match plan_jsonc(&path, b, exe, on) {
@@ -845,7 +859,15 @@ pub fn plan_register(
                 }
             },
         };
-        let key = path.display().to_string();
+        let key = if let Some(dir) = path.parent().filter(|p| p.ends_with("antigravity-acp")) {
+            // ACP may move the legacy file before the plugin is disabled.
+            dir.with_file_name("config")
+                .join("mcp_config.json")
+                .display()
+                .to_string()
+        } else {
+            path.display().to_string()
+        };
         let entry = match shape {
             Shape::Claude => claude_entry(exe),
             Shape::Agy => json!({ "command": exe, "args": ["mcp-server"] }),
@@ -911,7 +933,13 @@ pub fn plan_register(
             }
             let change = match orig {
                 Some(Value::String(t))
-                    if serde_json::from_str::<Value>(&t).ok().as_ref() == Some(&v) =>
+                    if (if shape == Shape::Agy {
+                        crate::agy::parse_mcp_config(t.as_bytes()).ok()
+                    } else {
+                        serde_json::from_str::<Value>(&t).ok()
+                    })
+                    .as_ref()
+                        == Some(&v) =>
                 {
                     Change::WriteFile {
                         path: path.clone(),

@@ -39,8 +39,8 @@ pub enum McpCmd {
     /// Show the canonical MCP list (redacted) plus per-target state.
     /// Read-only.
     List,
-    /// Sync the canonical list into secondary Claude accounts and the Codex
-    /// config. Read-only with --dry-run.
+    /// Sync the canonical list to Claude and Codex and register agentdeck
+    /// in T3 Antigravity profiles. Read-only with --dry-run.
     Sync {
         #[arg(long)]
         dry_run: bool,
