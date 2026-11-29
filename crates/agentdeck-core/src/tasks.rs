@@ -694,12 +694,11 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
         let Some(tid) = name.strip_suffix(".json") else {
             continue;
         };
-        let Ok(bytes) = fs::read(&p) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            continue;
-        };
+        // Fail closed: once tasks.json exists migration never reruns, so a
+        // skipped unreadable thread would lose its checklist for good.
+        let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+        let val = serde_json::from_slice::<Value>(&bytes)
+            .with_context(|| format!("decode {}", p.display()))?;
         let updated = val
             .get("updated")
             .and_then(Value::as_str)
@@ -713,11 +712,13 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
     let metas = t3::threads_meta(t3_root, &tids);
 
     let mut threads_to_strip: Vec<String> = Vec::new();
-    for (tid, _path, mut val, _) in thread_entries {
+    for (tid, path, mut val, _) in thread_entries {
         let checklist_val = val.as_object_mut().and_then(|o| o.remove("checklist"));
-        let items: Vec<LegacyChecklistItem> = checklist_val
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let items: Vec<LegacyChecklistItem> = match checklist_val {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v)
+                .with_context(|| format!("decode checklist in {}", path.display()))?,
+        };
         if items.is_empty() {
             continue;
         }
@@ -2153,8 +2154,27 @@ mod tests {
             serde_json::from_slice(&fs::read(th_dir.join("t-1.json")).unwrap()).unwrap();
         assert!(raw_thread.get("checklist").is_some());
 
-        // Refresh remaps slug-keyed tasks once T3 projects become available.
         fs::remove_file(bl_dir.join("broken.json")).unwrap();
+
+        // Unreadable thread JSON or a malformed checklist aborts before tasks.json is written.
+        fs::write(th_dir.join("t-bad.json"), b"{oops").unwrap();
+        let err = format!("{:#}", load(&paths, None).unwrap_err());
+        assert!(err.contains("t-bad.json"), "{err}");
+        assert!(!store_file(&paths).exists());
+        fs::write(
+            th_dir.join("t-bad.json"),
+            br#"{"checklist": [{"id": 5, "title": []}]}"#,
+        )
+        .unwrap();
+        let err = format!("{:#}", load(&paths, None).unwrap_err());
+        assert!(
+            err.contains("checklist in") && err.contains("t-bad.json"),
+            "{err}"
+        );
+        assert!(!store_file(&paths).exists());
+        fs::remove_file(th_dir.join("t-bad.json")).unwrap();
+
+        // Refresh remaps slug-keyed tasks once T3 projects become available.
         // Corrupt T3 DB must abort migration instead of silently falling back to slugs.
         let bad_t3 = dir.join("bad-t3");
         fs::create_dir_all(bad_t3.join("userdata")).unwrap();
