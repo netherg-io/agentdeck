@@ -512,8 +512,20 @@ fn insert_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
     true
 }
 
-/// Remove our hook entry (exact command match, so standalone-copy hooks are
-/// left alone); returns true when changed.
+/// Same hook command, also when one side names the binary through a symlinked
+/// directory (`~/.cargo/bin` -> real toolchain dir).
+fn same_hook_command(a: &str, b: &str) -> bool {
+    a == b
+        || (|| {
+            let (pa, ra) = a.split_once(" route hook ")?;
+            let (pb, rb) = b.split_once(" route hook ")?;
+            Some(ra == rb && std::fs::canonicalize(pa).ok()? == std::fs::canonicalize(pb).ok()?)
+        })()
+        .unwrap_or(false)
+}
+
+/// Remove our hook entry (same command per `same_hook_command`, so
+/// standalone-copy hooks are left alone); returns true when changed.
 fn remove_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
     let Some(pos) = arr
         .iter()
@@ -526,7 +538,11 @@ fn remove_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
         .and_then(|h| h.as_array_mut())
         .map(|hooks| {
             let before = hooks.len();
-            hooks.retain(|h| h.get("command").and_then(|c| c.as_str()) != Some(command));
+            hooks.retain(|h| {
+                !h.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| same_hook_command(c, command))
+            });
             hooks.len() != before
         })
         .unwrap_or(false);
@@ -1146,8 +1162,11 @@ pub fn hooks_present(home: &Path, exe: &Path) -> [bool; 4] {
                 a.iter().any(|e| {
                     e.get("matcher").and_then(|m| m.as_str()) == Some(matcher)
                         && e.get("hooks").and_then(|h| h.as_array()).is_some_and(|h| {
-                            h.iter()
-                                .any(|h| h.get("command").and_then(|c| c.as_str()) == Some(command))
+                            h.iter().any(|h| {
+                                h.get("command")
+                                    .and_then(|c| c.as_str())
+                                    .is_some_and(|c| same_hook_command(c, command))
+                            })
                         })
                 })
             })
@@ -1456,6 +1475,36 @@ mod tests {
         assert!(
             home.join(".gemini/config/plugins").exists(),
             "only our dir goes"
+        );
+    }
+
+    #[test]
+    fn disable_removes_hook_named_through_a_symlinked_bin_dir() {
+        let (paths, home) = test_paths("symlinked-bin");
+        std::fs::create_dir_all(home.join("real")).unwrap();
+        let exe = home.join("real/agentdeck");
+        std::fs::write(&exe, "").unwrap();
+        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
+        let linked = hook_command(&home.join("link/agentdeck"), "claude");
+        let settings = home.join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let v = serde_json::json!({"hooks": {"PreToolUse": [
+            {"matcher": CLAUDE_MATCHER, "hooks": [{"type": "command", "command": linked}]}
+        ]}});
+        std::fs::write(&settings, v.to_string()).unwrap();
+        assert!(
+            hooks_present(&home, &exe)[0],
+            "status sees the linked hook as ours"
+        );
+        let changes = plan_hooks_disable(&home, &paths, &exe, &paths.state_dir).unwrap();
+        crate::changes::apply_changes(&changes).unwrap();
+        let text = std::fs::read_to_string(&settings).unwrap();
+        assert!(!text.contains("route hook"), "{text}");
+        assert!(
+            plan_hooks_disable(&home, &paths, &exe, &paths.state_dir)
+                .unwrap()
+                .is_empty(),
+            "plan must converge"
         );
     }
 
