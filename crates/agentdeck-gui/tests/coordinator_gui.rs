@@ -1539,6 +1539,8 @@ fn tasks_attention_keeps_revocable_grant_and_all_closed_inbox_and_add_error_keep
 #[test]
 fn poll_keeps_migration_error_and_stays_read_only() {
     let _env = lock_env();
+    // The language is process-global; other tests leave it as "ru".
+    agentdeck_gui::i18n::set_language("en");
     let (paths, dir) = test_env("migrate-err");
     let bl = paths.state_dir.join("coordinator/backlog");
     std::fs::create_dir_all(&bl).unwrap();
