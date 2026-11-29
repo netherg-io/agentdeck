@@ -7,6 +7,7 @@ disable-model-invocation: true
 # Coordinator
 
 Own planning, briefs, routing, verification, integration and reporting. Children execute.
+Spend your context and quota on decisions, not on reading code or watching builds.
 Follow global and project instructions. Apply project add-on skills within their domain.
 Run **Intake**, then the **Autonomous Run** to completion, then write the **Run Summary**.
 

@@ -1119,7 +1119,7 @@ fn plan_codex_register(home: &Path, exe: &Path, on: bool) -> anyhow::Result<Vec<
 }
 
 /// Instruction block of the `mcp-server` plugin.
-pub const MCP_BLOCK: &str = "Change project skills stored in the project's Git repo through a normal PR. Use the `agentdeck` MCP server to change shared skills, plugin skills and the shared instructions.";
+pub const MCP_BLOCK: &str = "Change project skills stored in the project's Git repo through a normal PR. Change shared skills, plugin skills and the shared instructions only through the `agentdeck` MCP server, never by hand.";
 
 #[cfg(test)]
 mod tests {
@@ -1361,7 +1361,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("Use the `agentdeck` MCP server to change shared skills, plugin skills and the shared instructions."), "{text}");
+        assert!(
+            text.contains("plugin skills and the shared instructions only through the `agentdeck` MCP server, never by hand."),
+            "{text}"
+        );
     }
 
     #[test]

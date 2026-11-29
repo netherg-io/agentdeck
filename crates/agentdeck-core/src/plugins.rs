@@ -1351,7 +1351,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((PLUGIN_SKILLS_REV, hash), (11, 0x6f21_1b7e_38dc_82cd));
+        assert_eq!((PLUGIN_SKILLS_REV, hash), (11, 0x0c28_df39_1f8e_22a2));
     }
 
     /// Every file, link and dir under `root` except agentdeck's own config
