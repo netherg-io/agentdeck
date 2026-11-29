@@ -717,8 +717,8 @@ fn claude_hook_targets(home: &Path, paths: &Paths, exe: &Path) -> Vec<PathBuf> {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(".claude-"))
             .map(|e| e.path().join("settings.json"))
-            // Loose text match; remove_hook/insert_hook match commands exactly
-            // (a binary path through a symlinked dir included).
+            // Loose text match; remove_hook/insert_hook then compare commands
+            // with same_hook_command (canonical binary path).
             .filter(|p| {
                 std::fs::read_to_string(p).is_ok_and(|t| {
                     t.contains(" route hook --harness claude")
