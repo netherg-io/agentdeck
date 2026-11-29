@@ -630,7 +630,9 @@ pub struct QuotaWindow {
     pub pending: f64,
 }
 
-/// A short-window refill alone is insufficient evidence to clear a recent provider quota failure.
+/// Caps each Antigravity short window at its family's longer window. Used for
+/// live health only: a refilled 5-hour bucket alone must not clear a recent
+/// quota failure while the weekly one is exhausted.
 pub fn cap_antigravity_short_windows(windows: &mut [QuotaWindow]) {
     fn family(key: &str) -> String {
         let key = key.to_lowercase();

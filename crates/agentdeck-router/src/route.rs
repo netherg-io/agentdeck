@@ -2346,7 +2346,16 @@ fn build_route_output(
             .iter()
             .map(|(kind, count)| format!("{count} {kind}"))
             .collect::<Vec<_>>();
-        format!("no eligible model ({})", reasons.join(", "))
+        if reasons.is_empty() {
+            // No per-candidate gate failed: the shortage is capacity-wide.
+            if current_cfg.instance_limits.is_empty() {
+                "no adequate model with enough quota".into()
+            } else {
+                "no adequate model with enough quota and an available instance slot".into()
+            }
+        } else {
+            format!("no eligible model ({})", reasons.join(", "))
+        }
     };
     out.insert("reason".into(), Value::from(reason));
     out.insert(
@@ -6533,6 +6542,16 @@ mod live_quota_shape_tests {
             .find(|w| w.key == "3p-weekly")
             .unwrap();
         week.remaining_percent = 13.0;
+        assert!(!allowed(&u, "antigravity", "claude-sonnet-5-5")[1]);
+
+        // A fresh 5-hour bucket does not override an exhausted weekly one.
+        for w in u[0].windows.iter_mut() {
+            match w.key.as_str() {
+                "3p-weekly" => w.remaining_percent = 0.0,
+                "3p-5h" => w.remaining_percent = 100.0,
+                _ => {}
+            }
+        }
         assert!(!allowed(&u, "antigravity", "claude-sonnet-5-5")[1]);
     }
 

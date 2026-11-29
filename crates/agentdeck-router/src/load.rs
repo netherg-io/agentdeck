@@ -76,7 +76,7 @@ pub fn read_active_agents(file: &std::path::Path) -> AgentLoad {
         return unknown();
     }
     let agents = (|| {
-        // Older T3 schemas have no run `ordinal`; insertion order is the fallback.
+        // Older T3 schemas have no run `ordinal`; fall back to insertion order.
         let has_ordinal: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_runs') \
              WHERE name = 'ordinal')",
