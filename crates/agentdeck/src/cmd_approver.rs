@@ -69,6 +69,9 @@ pub struct ApproverConfigArgs {
     pub autonomous_timeout: Option<u64>,
     #[arg(long)]
     pub interactive_timeout: Option<u64>,
+    /// Enable or disable automatic approvals through the Policy Judge.
+    #[arg(long)]
+    pub judge_enabled: Option<bool>,
     /// Policy Judge provider (`openrouter` or `vercel`; pass `""` to reset to default).
     #[arg(long)]
     pub judge_provider: Option<String>,
@@ -101,6 +104,7 @@ impl ApproverConfigArgs {
     fn has_mutations(&self) -> bool {
         self.autonomous_timeout.is_some()
             || self.interactive_timeout.is_some()
+            || self.judge_enabled.is_some()
             || self.judge_provider.is_some()
             || self.judge_model.is_some()
             || self.judge_threshold.is_some()
@@ -120,6 +124,7 @@ pub fn approver_config(reg: &Registry) -> anyhow::Result<ApproverConfig> {
         socket_path: s.socket_path,
         autonomous_timeout_secs: s.autonomous_timeout_secs,
         interactive_timeout_secs: s.interactive_timeout_secs,
+        judge_enabled: s.judge_enabled,
         judge_provider: s.judge_provider,
         judge_model: s.judge_model,
         judge_confidence_threshold: s.judge_confidence_threshold,
@@ -189,6 +194,7 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
     if as_json {
         let mut out = json!({
             "enabled": cfg.enabled,
+            "system_relay_installed": agentdeck_core::approver_relay::installed(),
             "socket_path": socket,
             "socket_listening": socket_listening,
             "secrets_path": secrets_path,
@@ -196,6 +202,7 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
             "telegram_status": telegram_status,
             "autonomous_timeout_secs": cfg.autonomous_timeout_secs,
             "interactive_timeout_secs": cfg.interactive_timeout_secs,
+            "judge_enabled": cfg.judge_enabled,
             "judge_provider": provider,
             "judge_model": model,
             "judge_confidence_threshold": cfg.judge_confidence_threshold,
@@ -214,6 +221,14 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
 
     println!("enabled: {}", if cfg.enabled { "yes" } else { "no" });
     println!(
+        "system relay: {}",
+        if agentdeck_core::approver_relay::installed() {
+            "installed"
+        } else {
+            "absent"
+        }
+    );
+    println!(
         "socket: {} ({})",
         socket.display(),
         if socket_listening {
@@ -230,15 +245,19 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
         "timeouts: {}s autonomous / {}s interactive",
         cfg.autonomous_timeout_secs, cfg.interactive_timeout_secs
     );
-    println!(
-        "judge: {provider} {model} (threshold {:.2}, key {})",
-        cfg.judge_confidence_threshold,
-        if judge_key_present {
-            "found"
-        } else {
-            "missing"
-        }
-    );
+    if cfg.judge_enabled {
+        println!(
+            "judge: {provider} {model} (threshold {:.2}, key {})",
+            cfg.judge_confidence_threshold,
+            if judge_key_present {
+                "found"
+            } else {
+                "missing"
+            }
+        );
+    } else {
+        println!("judge: disabled");
+    }
     if !cfg.remote_hosts.is_empty() {
         println!("remote hosts: {}", cfg.remote_hosts.join(", "));
     }
@@ -427,6 +446,9 @@ fn apply_config_args(cfg: &mut ApproverSettings, args: &ApproverConfigArgs) {
     if let Some(v) = args.interactive_timeout {
         cfg.interactive_timeout_secs = v;
     }
+    if let Some(v) = args.judge_enabled {
+        cfg.judge_enabled = v;
+    }
     if let Some(p) = &args.judge_provider {
         cfg.judge_provider = (!p.trim().is_empty()).then(|| p.trim().to_string());
     }
@@ -487,6 +509,10 @@ fn config(paths: &Paths, args: ApproverConfigArgs) -> anyhow::Result<()> {
     settings::update_approver(paths, |cfg| {
         let before = cfg.clone();
         apply_config_args(cfg, &args);
+        if before.socket_path != cfg.socket_path {
+            cfg.validate()?;
+            agentdeck_core::approver_relay::set_broker_socket(&cfg.resolved_socket_path())?;
+        }
         changed = *cfg != before;
         Ok(())
     })?;

@@ -14,6 +14,7 @@ use iced::widget::{Space, column, pick_list, row, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::i18n::loader;
+use crate::pages::approver_hosts;
 use crate::pages::eval_history::{self, History};
 use crate::style as st;
 
@@ -1064,10 +1065,12 @@ pub struct ApproverState {
     pub owner_id: String,
     pub auto_timeout: String,
     pub inter_timeout: String,
+    pub judge_enabled: bool,
     pub judge: JudgeProvider,
     pub judge_model: String,
     pub confidence: String,
     pub remote_hosts: String,
+    pub relay: approver_hosts::State,
     pub socket_path: String,
     pub deny: String,
     pub busy: bool,
@@ -1106,10 +1109,12 @@ pub enum ApproverMsg {
     OwnerId(String),
     AutoTimeout(String),
     InterTimeout(String),
+    JudgeEnabled(bool),
     Judge(JudgeProvider),
     JudgeModel(String),
     Confidence(String),
     RemoteHosts(String),
+    Relay(approver_hosts::Msg),
     SocketPath(String),
     Deny(String),
     Save,
@@ -1319,16 +1324,22 @@ pub fn load_coord(paths: &Paths) -> Msg {
 
 fn approver_cfg(s: &ApproverState) -> Result<ApproverSettings, String> {
     let d = ApproverSettings::default();
-    let cfg = ApproverSettings {
+    let saved = s.loaded.cfg.as_ref().unwrap_or(&d);
+    let mut cfg = ApproverSettings {
         socket_path: blanked(&s.socket_path).map(PathBuf::from),
         autonomous_timeout_secs: seconds(&s.auto_timeout)?.unwrap_or(d.autonomous_timeout_secs),
         interactive_timeout_secs: seconds(&s.inter_timeout)?.unwrap_or(d.interactive_timeout_secs),
-        judge_provider: s.judge.stored(),
-        judge_model: blanked(&s.judge_model),
-        judge_confidence_threshold: number(&s.confidence)?.unwrap_or(d.judge_confidence_threshold),
-        remote_hosts: patterns(&s.remote_hosts),
+        judge_enabled: s.judge_enabled,
         extra_hard_deny_patterns: patterns(&s.deny),
+        ..saved.clone()
     };
+    if s.judge_enabled {
+        cfg.remote_hosts = patterns(&s.remote_hosts);
+        cfg.judge_provider = s.judge.stored();
+        cfg.judge_model = blanked(&s.judge_model);
+        cfg.judge_confidence_threshold =
+            number(&s.confidence)?.unwrap_or(d.judge_confidence_threshold);
+    }
     // Core bounds (timeout ranges, loopback rules live in the coordinator
     // cfg): reject here so the draft survives with an inline error.
     cfg.validate().map_err(|e| format!("{e:#}"))?;
@@ -1392,10 +1403,11 @@ fn update_approver(state: &mut ApproverState, paths: Paths, msg: ApproverMsg) ->
             if let Some(cfg) = &loaded.cfg {
                 state.auto_timeout = cfg.autonomous_timeout_secs.to_string();
                 state.inter_timeout = cfg.interactive_timeout_secs.to_string();
+                state.judge_enabled = cfg.judge_enabled;
                 state.judge = JudgeProvider::from_stored(cfg.judge_provider.as_deref());
                 state.judge_model = cfg.judge_model.clone().unwrap_or_default();
                 state.confidence = cfg.judge_confidence_threshold.to_string();
-                state.remote_hosts = cfg.remote_hosts.join(", ");
+                state.remote_hosts = format_patterns(&cfg.remote_hosts);
                 state.socket_path = cfg
                     .socket_path
                     .as_ref()
@@ -1429,6 +1441,10 @@ fn update_approver(state: &mut ApproverState, paths: Paths, msg: ApproverMsg) ->
             state.inter_timeout = v;
             Task::none()
         }
+        ApproverMsg::JudgeEnabled(enabled) => {
+            state.judge_enabled = enabled;
+            Task::none()
+        }
         ApproverMsg::Judge(p) => {
             state.judge = p;
             Task::none()
@@ -1444,6 +1460,9 @@ fn update_approver(state: &mut ApproverState, paths: Paths, msg: ApproverMsg) ->
         ApproverMsg::RemoteHosts(v) => {
             state.remote_hosts = v;
             Task::none()
+        }
+        ApproverMsg::Relay(msg) => {
+            approver_hosts::update(&mut state.relay, msg).map(|msg| am(ApproverMsg::Relay(msg)))
         }
         ApproverMsg::SocketPath(v) => {
             state.socket_path = v;
@@ -1472,11 +1491,26 @@ fn update_approver(state: &mut ApproverState, paths: Paths, msg: ApproverMsg) ->
                 }
                 Ok(cfg) => {
                     state.busy = true;
+                    let loaded = state.loaded.cfg.clone();
                     Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                settings::write_approver(&paths, &cfg, false)
-                                    .map_err(|e| format!("{e:#}"))?;
+                                settings::update_approver(&paths, |current| {
+                                    if loaded.as_ref().is_some_and(|before| before != current) {
+                                        anyhow::bail!(
+                                            "{}",
+                                            fl!(loader(), "approver-settings-conflict")
+                                        );
+                                    }
+                                    if cfg.socket_path != current.socket_path {
+                                        agentdeck_core::approver_relay::set_broker_socket(
+                                            &cfg.resolved_socket_path(),
+                                        )?;
+                                    }
+                                    *current = cfg;
+                                    Ok(())
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
                                 if cred_update.telegram_bot_token.is_some()
                                     || cred_update.telegram_owner_id.is_some()
                                 {
@@ -1800,7 +1834,7 @@ pub fn approver_view(state: &State) -> Element<'_, Msg> {
             fl!(loader(), "approver-bot-token-missing"),
         )
     };
-    let form = column![
+    let mut form = column![
         field(
             fl!(loader(), "approver-bot-token"),
             text_input(&token_placeholder, &s.bot_token)
@@ -1832,50 +1866,65 @@ pub fn approver_view(state: &State) -> Element<'_, Msg> {
             input(&s.inter_timeout, ApproverMsg::InterTimeout),
             None,
         ),
-        field(
-            fl!(loader(), "approver-judge-provider"),
-            iced::widget::pick_list(
-                [
-                    JudgeProvider::Default,
-                    JudgeProvider::OpenRouter,
-                    JudgeProvider::Vercel
-                ],
-                Some(s.judge),
-                |p| am(ApproverMsg::Judge(p)),
-            )
+        iced::widget::toggler(s.judge_enabled)
+            .label(fl!(loader(), "approver-judge-enabled"))
             .text_size(size)
-            .width(Length::Fill)
-            .into(),
-            None,
-        ),
-        field(
-            fl!(loader(), "approver-judge-model"),
-            input(&s.judge_model, ApproverMsg::JudgeModel),
-            Some(fl!(loader(), "approver-judge-hint")),
-        ),
-        field(
-            fl!(loader(), "approver-confidence"),
-            input(&s.confidence, ApproverMsg::Confidence),
-            None,
-        ),
-        field(
-            fl!(loader(), "approver-remote-hosts"),
-            input(&s.remote_hosts, ApproverMsg::RemoteHosts),
-            Some(fl!(loader(), "approver-remote-hint")),
-        ),
-        field(
+            .size(14)
+            .on_toggle_maybe((!s.busy).then_some(|on| am(ApproverMsg::JudgeEnabled(on)))),
+    ]
+    .spacing(st::SPACE_M);
+    if s.judge_enabled {
+        form = form.push(
+            column![
+                field(
+                    fl!(loader(), "approver-judge-provider"),
+                    iced::widget::pick_list(
+                        [
+                            JudgeProvider::Default,
+                            JudgeProvider::OpenRouter,
+                            JudgeProvider::Vercel
+                        ],
+                        Some(s.judge),
+                        |p| am(ApproverMsg::Judge(p)),
+                    )
+                    .text_size(size)
+                    .width(Length::Fill)
+                    .into(),
+                    None,
+                ),
+                field(
+                    fl!(loader(), "approver-judge-model"),
+                    input(&s.judge_model, ApproverMsg::JudgeModel),
+                    Some(fl!(loader(), "approver-judge-hint")),
+                ),
+                field(
+                    fl!(loader(), "approver-confidence"),
+                    input(&s.confidence, ApproverMsg::Confidence),
+                    None,
+                ),
+                field(
+                    fl!(loader(), "approver-remote-hosts"),
+                    input(&s.remote_hosts, ApproverMsg::RemoteHosts),
+                    Some(fl!(loader(), "approver-remote-hint")),
+                )
+            ]
+            .spacing(st::SPACE_M),
+        );
+    } else {
+        form = form.push(st::muted(fl!(loader(), "approver-judge-disabled")));
+    }
+    form = form
+        .push(field(
             fl!(loader(), "approver-socket-path"),
             input(&s.socket_path, ApproverMsg::SocketPath),
             Some(fl!(loader(), "approver-socket-hint")),
-        ),
-        field(
+        ))
+        .push(field(
             fl!(loader(), "approver-deny"),
             input(&s.deny, ApproverMsg::Deny),
             Some(fl!(loader(), "approver-deny-hint")),
-        ),
-        sub_save_row(s.busy, am(ApproverMsg::Save)),
-    ]
-    .spacing(st::SPACE_M);
+        ))
+        .push(sub_save_row(s.busy, am(ApproverMsg::Save)));
     let mut col = column![].spacing(st::SPACE_S);
     if let Some(e) = &s.loaded.error {
         col = col.push(st::card(st::muted(fl!(loader(), "load-error", what = e))));
@@ -1887,6 +1936,9 @@ pub fn approver_view(state: &State) -> Element<'_, Msg> {
     if let Some(result) = sub_result(&s.result) {
         col = col.push(result);
     }
+    col = col.push(st::card(
+        approver_hosts::view(&s.relay).map(|msg| am(ApproverMsg::Relay(msg))),
+    ));
     col.push(audit_card(s)).into()
 }
 

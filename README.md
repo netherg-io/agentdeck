@@ -187,6 +187,14 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   Checklist law in the MCP `initialize` instructions. After upgrading from
   0.1.16 with `router` on, run `agentdeck plugin enable coordinator` to keep
   the skill.
+- `approver` — Telegram confirmations and optional automatic approvals for
+  active mandates. With the user daemon installed, enabling Approver installs
+  and starts `agent-approver-relay.service` through Polkit. Disabling it removes
+  the system unit, socket and managed `agent-sudo` launcher. In **Approver**,
+  select a host from `/etc/agent-approver/hosts.json` to set its sudo password.
+  Agentdeck reads the hosts file and stores password overrides in the root-only
+  `/etc/agent-approver/sudo-passwords.json` across reinstalls. The system relay
+  uses Python 3 and OpenSSH.
 - `mcp-server` — registers `agentdeck mcp-server` (stdio MCP) in every harness
   (Claude profiles, Codex, Antigravity, OpenCode) and adds an instruction block
   telling models to use it. Tools: `skills_list` (origins, invocation and

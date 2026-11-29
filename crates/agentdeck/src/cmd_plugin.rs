@@ -64,18 +64,21 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
             let exe = agentdeck_core::current_exe()?;
             let files = plugins::default_instruction_files(&home);
             let changes = plugins::plan_enable(paths, &home, &files, &exe, &name, replace)?;
-            if changes.is_empty() {
+            if changes.is_empty() && name != plugins::PLUGIN_APPROVER {
                 println!("{name}: already enabled");
                 return Ok(());
             }
             for c in &changes {
                 println!("{}", c.describe());
             }
+            if name == plugins::PLUGIN_APPROVER {
+                println!("Install and start the Approver system relay (Polkit)");
+            }
             if dry_run {
                 println!("dry-run: nothing changed");
                 return Ok(());
             }
-            plugins::apply_all(paths, &name, true, &changes)?;
+            plugins::apply_authorized(paths, &home, &name, true, &changes)?;
             // Skills first: a malformed managed block must not leave them unsynced.
             plugins::sync_plugin_skills(paths, &home)?;
             plugins::sync_managed_blocks(paths, &home)?;
@@ -87,18 +90,24 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
             let exe = agentdeck_core::current_exe()?;
             let files = plugins::default_instruction_files(&home);
             let changes = plugins::plan_disable(paths, &home, &files, &exe, &name)?;
-            if changes.is_empty() {
+            if changes.is_empty()
+                && (name != plugins::PLUGIN_APPROVER
+                    || !agentdeck_core::approver_relay::installed())
+            {
                 println!("{name}: already disabled");
                 return Ok(());
             }
             for c in &changes {
                 println!("{}", c.describe());
             }
+            if name == plugins::PLUGIN_APPROVER && agentdeck_core::approver_relay::installed() {
+                println!("Stop and remove the Approver system relay (Polkit)");
+            }
             if dry_run {
                 println!("dry-run: nothing changed");
                 return Ok(());
             }
-            plugins::apply_all(paths, &name, false, &changes)?;
+            plugins::apply_authorized(paths, &home, &name, false, &changes)?;
             // Skills first: a malformed managed block must not leave them unsynced.
             plugins::sync_plugin_skills(paths, &home)?;
             plugins::sync_managed_blocks(paths, &home)?;
@@ -125,15 +134,20 @@ pub fn uninstall(paths: &Paths, dry_run: bool) -> anyhow::Result<()> {
         plugins::PLUGIN_MCP_SERVER,
         plugins::PLUGIN_AGENT_PROCESS,
     ] {
-        if !plugins::plugin_enabled(&reg, name) {
+        if !(plugins::plugin_enabled(&reg, name)
+            || (name == plugins::PLUGIN_APPROVER && agentdeck_core::approver_relay::installed()))
+        {
             continue;
         }
         let changes = plugins::plan_disable(paths, &home, &files, &exe, name)?;
         for c in &changes {
             println!("{}", c.describe());
         }
+        if name == plugins::PLUGIN_APPROVER && agentdeck_core::approver_relay::installed() {
+            println!("Stop and remove the Approver system relay (Polkit)");
+        }
         if !dry_run {
-            plugins::apply_all(paths, name, false, &changes)?;
+            plugins::apply_authorized(paths, &home, name, false, &changes)?;
         }
     }
     reg.plugins.clear();

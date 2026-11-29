@@ -37,6 +37,7 @@ pub struct ApproverConfig {
     pub autonomous_timeout_secs: u64,
     #[serde(default = "default_interactive_timeout")]
     pub interactive_timeout_secs: u64,
+    pub judge_enabled: bool,
     pub judge_provider: Option<String>,
     pub judge_model: Option<String>,
     #[serde(default = "default_confidence_threshold")]
@@ -52,6 +53,7 @@ impl Default for ApproverConfig {
             socket_path: None,
             autonomous_timeout_secs: DEFAULT_AUTONOMOUS_TIMEOUT_SECS,
             interactive_timeout_secs: DEFAULT_INTERACTIVE_TIMEOUT_SECS,
+            judge_enabled: true,
             judge_provider: None,
             judge_model: None,
             judge_confidence_threshold: DEFAULT_JUDGE_CONFIDENCE_THRESHOLD,

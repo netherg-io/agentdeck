@@ -391,6 +391,7 @@ pub struct ApproverSettings {
     pub autonomous_timeout_secs: u64,
     #[serde(default = "default_approver_interactive_timeout")]
     pub interactive_timeout_secs: u64,
+    pub judge_enabled: bool,
     pub judge_provider: Option<String>,
     pub judge_model: Option<String>,
     #[serde(default = "default_approver_confidence_threshold")]
@@ -405,6 +406,7 @@ impl Default for ApproverSettings {
             socket_path: None,
             autonomous_timeout_secs: DEFAULT_APPROVER_AUTONOMOUS_TIMEOUT_SECS,
             interactive_timeout_secs: DEFAULT_APPROVER_INTERACTIVE_TIMEOUT_SECS,
+            judge_enabled: true,
             judge_provider: None,
             judge_model: None,
             judge_confidence_threshold: DEFAULT_APPROVER_CONFIDENCE_THRESHOLD,
@@ -535,6 +537,12 @@ fn apply_approver_to_registry(reg: &mut Registry, cfg: &ApproverSettings) -> any
             "interactive_timeout_secs",
             cfg.interactive_timeout_secs,
         )?)),
+    );
+    set(
+        reg,
+        "approver",
+        "judge_enabled",
+        (!cfg.judge_enabled).then_some(toml::Value::Boolean(false)),
     );
     set(
         reg,
@@ -1535,6 +1543,7 @@ mod tests {
             socket_path: Some(PathBuf::from("/tmp/custom-approver.sock")),
             autonomous_timeout_secs: 90,
             interactive_timeout_secs: 300,
+            judge_enabled: false,
             judge_provider: Some(PROVIDER_OPENROUTER.into()),
             judge_model: Some("~typesafe/jev-latest".into()),
             judge_confidence_threshold: 0.9,

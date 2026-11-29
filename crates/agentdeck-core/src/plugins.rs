@@ -952,16 +952,20 @@ pub fn status(paths: &Paths, home: &Path, exe: &Path) -> Vec<PluginStatus> {
                 "timeouts: {}s autonomous / {}s interactive",
                 app.autonomous_timeout_secs, app.interactive_timeout_secs
             ),
-            format!(
-                "judge: {} {} (threshold {:.2})",
-                app.judge_provider
-                    .as_deref()
-                    .unwrap_or(crate::settings::PROVIDER_OPENROUTER),
-                app.judge_model
-                    .as_deref()
-                    .unwrap_or(crate::settings::DEFAULT_DECISION_MODEL),
-                app.judge_confidence_threshold,
-            ),
+            if app.judge_enabled {
+                format!(
+                    "judge: {} {} (threshold {:.2})",
+                    app.judge_provider
+                        .as_deref()
+                        .unwrap_or(crate::settings::PROVIDER_OPENROUTER),
+                    app.judge_model
+                        .as_deref()
+                        .unwrap_or(crate::settings::DEFAULT_DECISION_MODEL),
+                    app.judge_confidence_threshold,
+                )
+            } else {
+                "judge: disabled".into()
+            },
         ],
         Err(e) => vec![
             format!("config: invalid ({e:#})"),
@@ -1281,6 +1285,26 @@ pub fn apply_all(
         Registry::update(paths, |reg| set_plugin_flag(reg, name, enable))?;
     }
     Ok(())
+}
+
+/// Apply a confirmed CLI or GUI change, including the system relay for Approver.
+pub fn apply_authorized(
+    paths: &Paths,
+    home: &Path,
+    name: &str,
+    enable: bool,
+    changes: &[Change],
+) -> anyhow::Result<()> {
+    if name != PLUGIN_APPROVER {
+        return apply_all(paths, name, enable, changes);
+    }
+    Registry::update_locked(paths, |reg| {
+        let socket = enable
+            .then(|| crate::settings::read_approver(reg).map(|cfg| cfg.resolved_socket_path()))
+            .transpose()?;
+        crate::approver_relay::reconcile(socket.as_deref(), home)?;
+        set_plugin_flag(reg, name, enable)
+    })
 }
 
 /// Process-wide lock for tests mutating `XDG_CONFIG_HOME`/`AGENTDECK_*` env.

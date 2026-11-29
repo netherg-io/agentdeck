@@ -1,0 +1,14 @@
+# Managed by Agentdeck Approver
+[Unit]
+Description=Agentdeck Approver root relay
+After=network-online.target
+
+[Service]
+Type=exec
+RuntimeDirectory=agent-approver
+Environment=AGENT_APPROVER_UID=@UID@
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-approver/relay.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

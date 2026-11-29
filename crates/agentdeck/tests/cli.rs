@@ -241,9 +241,15 @@ fn approver_and_coordinator_cli_subcommands() {
         )
     };
 
-    // Plugin enable/list/disable for approver.
-    let (code, out, err) = run_env(&["plugin", "enable", "approver"]);
+    // Preview system installation without requesting Polkit on the test host.
+    let (code, out, err) = run_env(&["plugin", "enable", "approver", "--dry-run"]);
     assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("Install and start the Approver system relay"),
+        "{out}"
+    );
+    let paths = agentdeck_core::Paths::new(dir.join("config"), dir.join("state"));
+    agentdeck_core::plugins::set_plugin_state(&paths, "approver", true, false).unwrap();
     let (code, out, err) = run_env(&["plugin", "list"]);
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("approver enabled=yes"), "{out}");
@@ -270,6 +276,8 @@ fn approver_and_coordinator_cli_subcommands() {
         "95",
         "--judge-threshold",
         "0.9",
+        "--judge-enabled",
+        "false",
         "--add-remote-host",
         "homeserver",
     ]);
@@ -279,6 +287,7 @@ fn approver_and_coordinator_cli_subcommands() {
     assert_eq!(code, Some(0), "{out}{err}");
     let st: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(st["enabled"], true);
+    assert_eq!(st["judge_enabled"], false);
     assert_eq!(st["autonomous_timeout_secs"], 95);
     assert_eq!(st["remote_hosts"], serde_json::json!(["homeserver"]));
 
@@ -392,8 +401,9 @@ fn approver_and_coordinator_cli_subcommands() {
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("checkpoint eval:"), "{out}");
 
-    let (code, out, err) = run_env(&["plugin", "disable", "approver"]);
+    let (code, out, err) = run_env(&["plugin", "disable", "approver", "--dry-run"]);
     assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("dry-run"), "{out}");
 
     let _ = std::fs::remove_file(&live_sock);
     let _ = std::fs::remove_dir_all(&dir);

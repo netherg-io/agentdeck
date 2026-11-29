@@ -405,10 +405,10 @@ where
         Option<String>,
         Option<JudgeChannel>,
     ) = (None, None, None, None);
-    if let Some(initial_mandate) = mandate
-        .as_ref()
-        .filter(|_| autonomous && !perimeter.is_hard_deny() && host_authenticated_for_judge(req))
-        .cloned()
+    if ctx.config.judge_enabled
+        && !perimeter.is_hard_deny()
+        && host_authenticated_for_judge(req)
+        && let Some(initial_mandate) = mandate.clone()
     {
         let result = tokio::select! {
             biased;
