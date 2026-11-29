@@ -233,17 +233,28 @@ pub fn parse_task_ids(v: &Value) -> anyhow::Result<Vec<u64>> {
 }
 
 pub(crate) fn save_json<T: Serialize>(path: &Path, data: &T) -> anyhow::Result<()> {
-    fs::create_dir_all(path.parent().expect("state file has a dir"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(data)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_private(path, "json.tmp", &serde_json::to_vec_pretty(data)?)
 }
 
 pub(crate) fn save_text(path: &Path, text: &str) -> anyhow::Result<()> {
+    write_private(path, "tmp", text.as_bytes())
+}
+
+/// Atomic replace through a fresh 0600 temp file: task text and history stay owner-only.
+fn write_private(path: &Path, tmp_ext: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(path.parent().expect("state file has a dir"))?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text)?;
+    let tmp = path.with_extension(tmp_ext);
+    // A stale temp file could carry wider permissions; create_new needs it gone.
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -2231,6 +2242,24 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("belongs to thread t-owner"), "{err}");
+    }
+
+    #[test]
+    fn store_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _) = fx("perms");
+        let p = dir.join("x/tasks.json");
+        save_json(&p, &serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let q = dir.join("x/notes.md");
+        save_text(&q, "hi").unwrap();
+        assert_eq!(
+            fs::metadata(&q).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
