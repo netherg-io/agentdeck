@@ -2,18 +2,67 @@
 //! install that reaches every harness dir, an instructions edit, and refusal
 //! once the plugin is disabled.
 
+use std::ffi::{CString, OsString};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::unix::{
+    ffi::{OsStrExt, OsStringExt},
+    fs::OpenOptionsExt,
+};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let template = std::env::temp_dir().join(format!("agentdeck-mcp-{tag}-XXXXXX"));
+        let mut bytes = CString::new(template.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        // SAFETY: mkdtemp replaces the six trailing Xs in this writable C string.
+        let created = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+        assert!(
+            !created.is_null(),
+            "mkdtemp: {}",
+            std::io::Error::last_os_error()
+        );
+        bytes.pop();
+        Self(OsString::from_vec(bytes).into())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn spawn(command: &mut Command) -> Self {
+        Self(command.spawn().unwrap())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn session(dir: &Path, requests: &[Value]) -> Vec<Value> {
     session_env(dir, &[], requests)
 }
 
 fn session_env(dir: &Path, env: &[(&str, &str)], requests: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentdeck"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentdeck"));
+    command
         .arg("mcp-server")
         .env_remove("T3CODE_THREAD_ID")
         .env_remove("OPENROUTER_API_KEY")
@@ -31,9 +80,9 @@ fn session_env(dir: &Path, env: &[(&str, &str)], requests: &[Value]) -> Vec<Valu
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut guard = ChildGuard::spawn(&mut command);
+    let child = &mut guard.0;
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut replies = Vec::new();
@@ -1415,11 +1464,7 @@ fn route_batch_resolves_secondary_account_via_t3_thread_and_hits_hook_cache() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn setup_route_batch_fixture(
-    dir: &Path,
-    mock_jev_body: Value,
-) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-    let _ = std::fs::remove_dir_all(dir);
+fn setup_route_batch_fixture(dir: &Path, mock_jev_body: Value) -> (PathBuf, PathBuf, PathBuf) {
     let home = dir.join("home");
     let runtime = dir.join("runtime");
     let xdg_state = dir.join("xdg-state");
@@ -1489,36 +1534,15 @@ fn setup_route_batch_fixture(
     (runtime, router_json, mock_jev)
 }
 
-#[test]
-fn slow_route_batch_does_not_block_ping_on_same_stdio_session() {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let dir = std::env::temp_dir().join(format!(
-        "agentdeck-mcp-concurrent-ping-{}",
-        std::process::id()
-    ));
-    let mock_body = json!({
-        "answers": {
-            "size": {"score": 1, "confidence": 0.9},
-            "difficulty": {"score": 1, "confidence": 0.9},
-            "review": {"score": 0, "confidence": 0.95},
-            "codex_gpt_6_1_sol": {"score": 2.8, "confidence": 0.9, "probabilities": {"0": 0.0, "1": 0.05, "2": 0.15, "3": 0.8}},
-            "claudeagent_claude_opus_5_5": {"score": 2.2, "confidence": 0.85, "probabilities": {"0": 0.0, "1": 0.1, "2": 0.7, "3": 0.2}}
-        },
-        "usage": {"cost": 0.003}
-    })
-    .to_string();
-    let (runtime, router_json, _mock_jev) = setup_route_batch_fixture(&dir, json!({}));
-
-    // Replace mock jev file with a named pipe: opening O_WRONLY blocks until route_batch
-    // actually opens it for reading, giving a deterministic barrier without timers.
+fn route_batch_fifo_command(dir: &Path) -> (Command, PathBuf) {
+    let (runtime, router_json, _) = setup_route_batch_fixture(dir, json!({}));
     let mock_fifo = dir.join("jev.fifo");
-    let _ = std::fs::remove_file(&mock_fifo);
     let c_fifo = CString::new(mock_fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_fifo is a valid C string for the duration of the call.
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentdeck"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentdeck"));
+    command
         .arg("mcp-server")
         .env_remove("T3CODE_THREAD_ID")
         .env_remove("OPENROUTER_API_KEY")
@@ -1532,11 +1556,49 @@ fn slow_route_batch_does_not_block_ping_on_same_stdio_session() {
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("MODEL_ROUTE_ROUTER_JSON", &router_json)
         .env("AGENTDECK_ROUTE_MOCK_JEV", &mock_fifo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdin(Stdio::piped());
+    (command, mock_fifo)
+}
+
+fn wait_for_mock_fifo_reader(mock_fifo: &Path) -> File {
+    // O_NONBLOCK reports ENXIO until route_batch opens the FIFO for reading.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(mock_fifo)
+        {
+            Ok(f) => return f,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "route_batch never opened the mock FIFO"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("open mock FIFO: {e}"),
+        }
+    }
+}
+
+#[test]
+fn slow_route_batch_does_not_block_ping_on_same_stdio_session() {
+    let dir = TempDir::new("concurrent-ping");
+    let mock_body = json!({
+        "answers": {
+            "size": {"score": 1, "confidence": 0.9},
+            "difficulty": {"score": 1, "confidence": 0.9},
+            "review": {"score": 0, "confidence": 0.95},
+            "codex_gpt_6_1_sol": {"score": 2.8, "confidence": 0.9, "probabilities": {"0": 0.0, "1": 0.05, "2": 0.15, "3": 0.8}},
+            "claudeagent_claude_opus_5_5": {"score": 2.2, "confidence": 0.85, "probabilities": {"0": 0.0, "1": 0.1, "2": 0.7, "3": 0.2}}
+        },
+        "usage": {"cost": 0.003}
+    })
+    .to_string();
+    let (mut command, mock_fifo) = route_batch_fifo_command(&dir.0);
+    let mut guard = ChildGuard::spawn(command.stdout(Stdio::piped()).stderr(Stdio::null()));
+    let child = &mut guard.0;
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -1575,27 +1637,7 @@ fn slow_route_batch_does_not_block_ping_on_same_stdio_session() {
     writeln!(stdin, "{slow}").unwrap();
     stdin.flush().unwrap();
 
-    // A non-blocking open fails with ENXIO until route_batch opens the FIFO for
-    // reading; poll with a deadline so a broken route_batch fails, not hangs.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut fifo_writer = loop {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&mock_fifo)
-        {
-            Ok(f) => break f,
-            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "route_batch never opened the mock FIFO"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => panic!("open mock FIFO: {e}"),
-        }
-    };
+    let mut fifo_writer = wait_for_mock_fifo_reader(&mock_fifo);
 
     // While route_batch is deterministically blocked reading the FIFO, send ping (id 11)
     // and assert ping replies BEFORE releasing the mock judge response.
@@ -1644,18 +1686,14 @@ fn slow_route_batch_does_not_block_ping_on_same_stdio_session() {
         res["briefHintIndex"].is_u64() && batch["briefHints"].is_array(),
         "compact reply must include briefHints reference: {batch}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn route_batch_default_compact_under_4000_chars_and_verbose_returns_full() {
-    let dir = std::env::temp_dir().join(format!(
-        "agentdeck-mcp-route-batch-compact-{}",
-        std::process::id()
-    ));
+    let workspace = TempDir::new("route-batch-compact");
+    let dir = &workspace.0;
     let (runtime, router_json, mock_jev) = setup_route_batch_fixture(
-        &dir,
+        dir,
         json!({
             "answers": {
                 "size": {"score": 1, "confidence": 0.9},
@@ -1691,7 +1729,7 @@ fn route_batch_default_compact_under_4000_chars_and_verbose_returns_full() {
     ]);
 
     let replies = session_env(
-        &dir,
+        dir,
         &env,
         &[
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -1815,7 +1853,7 @@ fn route_batch_default_compact_under_4000_chars_and_verbose_returns_full() {
     )
     .unwrap();
     let warn_replies = session_env(
-        &dir,
+        dir,
         &env,
         &[call(
             4,
@@ -1843,17 +1881,12 @@ fn route_batch_default_compact_under_4000_chars_and_verbose_returns_full() {
             .is_some_and(|s| s.contains("below 0.4")),
         "compact confidenceWarning should carry message string only: {wr}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pipelined_instructions_edits_and_invalid_utf8_preserve_all_writes_and_replies() {
-    let dir = std::env::temp_dir().join(format!(
-        "agentdeck-mcp-serial-edits-utf8-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let workspace = TempDir::new("serial-edits-utf8");
+    let dir = &workspace.0;
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(dir.join("config")).unwrap();
@@ -1869,7 +1902,8 @@ fn pipelined_instructions_edits_and_invalid_utf8_preserve_all_writes_and_replies
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentdeck"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentdeck"));
+    command
         .arg("mcp-server")
         .env_remove("T3CODE_THREAD_ID")
         .env("AGENTDECK_T3_DIR", dir.join("no-t3"))
@@ -1879,9 +1913,9 @@ fn pipelined_instructions_edits_and_invalid_utf8_preserve_all_writes_and_replies
         .env("XDG_STATE_HOME", dir.join("xdg-state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let mut guard = ChildGuard::spawn(&mut command);
+    let child = &mut guard.0;
 
     let mut stdin = child.stdin.take().unwrap();
     writeln!(
@@ -1912,10 +1946,9 @@ fn pipelined_instructions_edits_and_invalid_utf8_preserve_all_writes_and_replies
     .unwrap();
     drop(stdin);
 
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let replies: Vec<Value> = String::from_utf8(out.stdout)
-        .unwrap()
+    let stdout = std::io::read_to_string(child.stdout.take().unwrap()).unwrap();
+    assert!(child.wait().unwrap().success());
+    let replies: Vec<Value> = stdout
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
@@ -1939,59 +1972,75 @@ fn pipelined_instructions_edits_and_invalid_utf8_preserve_all_writes_and_replies
             "pipelined instructions_edit {i} lost: {final_md}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn stdout_write_error_exits_promptly_without_waiting_for_stdin_eof() {
-    let Ok(dev_full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+    let Ok(dev_full) = OpenOptions::new().write(true).open("/dev/full") else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!("agentdeck-mcp-dev-full-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let dir = TempDir::new("dev-full");
+    let (mut command, mock_fifo) = route_batch_fifo_command(&dir.0);
+    let mut guard = ChildGuard::spawn(command.stdout(dev_full).stderr(Stdio::piped()));
+    let child = &mut guard.0;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agentdeck"))
-        .arg("mcp-server")
-        .env_remove("T3CODE_THREAD_ID")
-        .env("AGENTDECK_T3_DIR", dir.join("no-t3"))
-        .env("HOME", dir.join("home"))
-        .env("AGENTDECK_CONFIG_DIR", dir.join("config"))
-        .env("AGENTDECK_STATE_DIR", dir.join("state"))
-        .env("XDG_STATE_HOME", dir.join("xdg-state"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(dev_full))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    // Keep stdin open on purpose: server must exit promptly on stdout ENOSPC.
     let mut stdin = child.stdin.take().unwrap();
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
-    )
-    .unwrap();
+    let request = call(
+        1,
+        "route_batch",
+        json!({
+            "harness": "claude",
+            "launches": [{
+                "tool": "mcp__t3-code__delegate_task",
+                "input": {"task": "Check stdout write failure during a pending stdin read"}
+            }]
+        }),
+    );
+    writeln!(stdin, "{request}").unwrap();
     stdin.flush().unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut fifo_writer = wait_for_mock_fifo_reader(&mock_fifo);
+    // route_batch has consumed the only request and cannot reply until FIFO EOF.
+    let threads = format!("/proc/{}/task", child.id());
+    let read_syscall = libc::SYS_read.to_string();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !std::fs::read_dir(&threads).unwrap().any(|entry| {
+        let path = entry.unwrap().path().join("syscall");
+        std::fs::read_to_string(path).is_ok_and(|syscall| {
+            let mut fields = syscall.split_whitespace();
+            fields.next() == Some(read_syscall.as_str()) && fields.next() == Some("0x0")
+        })
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "mcp-server never blocked in read on stdin after dispatching route_batch"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fifo_writer.write_all(b"{}").unwrap();
+    drop(fifo_writer);
+
+    // Keep stdin open until the process exits on stdout ENOSPC.
+    let deadline = Instant::now() + Duration::from_secs(3);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "mcp-server hung waiting for stdin EOF after stdout write failure"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     };
     drop(stdin);
     assert!(
         !status.success(),
         "stdout write failure must exit non-zero, got {status}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = std::io::read_to_string(child.stderr.take().unwrap()).unwrap();
+    let enospc = std::io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+    assert!(stderr.contains(&enospc), "expected stdout ENOSPC: {stderr}");
 }
 
 #[test]
