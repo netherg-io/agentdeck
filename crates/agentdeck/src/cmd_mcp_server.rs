@@ -265,7 +265,7 @@ fn tools() -> Value {
         },
         {
             "name": "route_batch",
-            "description": "Pre-route a wave of 2 or more delegate launches in batched judge requests and warm the 10-minute routing cache. Call before launching 2+ delegates in one turn with the exact tool names and input payloads you will launch, then launch with the same payloads (a changed payload misses the cache). Returns compact per-launch results (target, source, jevChannel, jevCache, confidence, briefHintIndex, warnings/confidenceWarning messages, validation, or truncated error) plus deduplicated top-level briefHints in input order; append briefHints[briefHintIndex] verbatim to the task when present. Pass `verbose: true` for the full `agentdeck route` JSON.",
+            "description": "Pre-route a wave of 2 or more delegate launches in batched judge requests and warm the 10-minute routing cache. Call before launching 2+ delegates in one turn with the exact tool names and input payloads you will launch, then launch with the same payloads (a changed payload misses the cache). Returns compact per-launch results (target, source, jevChannel, jevCache, confidence, briefHintIndex, warnings/confidenceWarning messages, validation, or truncated error) plus deduplicated top-level briefHints in input order; append briefHints[briefHintIndex] verbatim to the task when present. A null target has a summary in `reason`. Pass `verbose: true` for the full `agentdeck route` JSON, including `exclusionReason` for each ineligible candidate.",
             "inputSchema": {
                 "type": "object",
                 "required": ["launches"],

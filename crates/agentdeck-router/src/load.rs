@@ -6,7 +6,7 @@ use crate::policy::ActiveAgent;
 
 const ACTIVE_AGENTS_SQL: &str = "
       WITH active_turns AS (
-        SELECT DISTINCT p.provider_thread_id AS id, p.provider_instance_id AS provider,
+        SELECT DISTINCT p.provider_thread_id AS id, p.provider_instance_id AS provider, p.thread_id,
           COALESCE(json_extract(n.payload_json, '$.model'), s.model) AS model
         FROM orchestration_v2_projection_provider_turns v
         JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
@@ -14,6 +14,25 @@ const ACTIVE_AGENTS_SQL: &str = "
         LEFT JOIN orchestration_v2_projection_subagents n
           ON n.provider_thread_id = p.provider_thread_id AND n.origin = 'provider_native' AND n.status = 'running'
         WHERE v.status = 'running' AND p.status = 'active' AND (s.status IS NULL OR s.status = 'ready')
+      ), unmatched_runs AS (
+        SELECT r.run_id AS id, r.provider_instance_id AS provider, r.thread_id, r.status,
+          ROW_NUMBER() OVER (PARTITION BY r.thread_id ORDER BY r.status = 'queued', {RUN_ORDER}, r.run_id) AS position,
+          CASE WHEN r.status = 'waiting'
+            THEN COALESCE(s.model, json_extract(r.payload_json, '$.modelSelection.model'))
+            ELSE COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), s.model) END AS model
+        FROM orchestration_v2_projection_runs r
+        LEFT JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
+        LEFT JOIN orchestration_v2_projection_provider_sessions s USING (provider_session_id)
+        WHERE r.status IN ('queued', 'preparing', 'starting', 'waiting', 'running')
+          -- A held run waits for manual release and does not reserve a slot.
+          AND NOT (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS 1)
+          AND NOT (r.status = 'running' AND EXISTS (SELECT 1 FROM active_turns live WHERE live.id = r.provider_thread_id))
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_provider_turns v
+            JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = v.run_attempt_id
+            JOIN active_turns live ON live.id = v.provider_thread_id
+            WHERE a.run_id = r.run_id AND v.status = 'running'
+          )
       )
       SELECT id, provider, model FROM active_turns
       UNION ALL
@@ -30,23 +49,11 @@ const ACTIVE_AGENTS_SQL: &str = "
       WHERE n.origin = 'provider_native' AND n.status = 'running' AND n.provider_thread_id IS NULL
         AND (s.status IS NULL OR s.status = 'ready')
       UNION ALL
-      -- A held queued run (queueHeld) waits for a manual release and may never start: no slot.
-      SELECT r.run_id AS id, r.provider_instance_id AS provider,
-        CASE WHEN r.status = 'waiting'
-          THEN COALESCE(s.model, json_extract(r.payload_json, '$.modelSelection.model'))
-          ELSE COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), s.model) END AS model
-      FROM orchestration_v2_projection_runs r
-      LEFT JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
-      LEFT JOIN orchestration_v2_projection_provider_sessions s USING (provider_session_id)
-      WHERE r.status IN ('queued', 'preparing', 'starting', 'waiting', 'running')
-        AND NOT (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS 1)
-        AND NOT (r.status = 'running' AND EXISTS (SELECT 1 FROM active_turns live WHERE live.id = r.provider_thread_id))
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_provider_turns v
-          JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id = v.run_attempt_id
-          JOIN active_turns live ON live.id = v.provider_thread_id
-          WHERE a.run_id = r.run_id AND v.status = 'running'
-        )
+      -- A T3 thread runs its queued turns serially, including across provider changes.
+      SELECT r.id, r.provider, r.model FROM unmatched_runs r
+      WHERE r.status != 'queued' OR (r.position = 1 AND NOT EXISTS (
+        SELECT 1 FROM active_turns live WHERE live.thread_id = r.thread_id
+      ))
     ";
 
 pub struct AgentLoad {
@@ -69,7 +76,15 @@ pub fn read_active_agents(file: &std::path::Path) -> AgentLoad {
         return unknown();
     }
     let agents = (|| {
-        let mut stmt = db.prepare(ACTIVE_AGENTS_SQL)?;
+        // Older T3 schemas have no run `ordinal`; fall back to insertion order.
+        let has_ordinal: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('orchestration_v2_projection_runs') \
+             WHERE name = 'ordinal')",
+            [],
+            |r| r.get(0),
+        )?;
+        let order = if has_ordinal { "r.ordinal" } else { "r.rowid" };
+        let mut stmt = db.prepare(&ACTIVE_AGENTS_SQL.replace("{RUN_ORDER}", order))?;
         let rows = stmt.query_map([], |row| {
             Ok(ActiveAgent {
                 id: row.get::<_, String>(0)?,
@@ -466,7 +481,33 @@ mod legacy_suite_tests {
         provider_instance_id TEXT);";
 
     #[test]
-    fn active_agent_matrix_matches_legacy_suite() {
+    fn active_agents_load_without_run_ordinal_column() {
+        let dir = std::env::temp_dir().join(format!("router-load-noord-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.sqlite");
+        let _ = std::fs::remove_file(&file);
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch(&SCHEMA.replace(
+            " ordinal INTEGER NOT NULL,\n        provider TEXT NOT NULL, provider_thread_id",
+            "\n        provider TEXT NOT NULL, provider_thread_id",
+        ))
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO orchestration_v2_projection_runs
+             (run_id, thread_id, provider, status, requested_at, payload_json, provider_instance_id)
+             VALUES ('a', 'idle', 'codex', 'queued', '', '{}', 'codex'),
+                    ('b', 'idle', 'codex', 'queued', '', '{}', 'codex');",
+        )
+        .unwrap();
+        drop(db);
+        let load = read_active_agents(&file);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(load.known, "{:?}", load.note);
+        assert_eq!(load.agents.len(), 1, "{:?}", load.agents);
+    }
+
+    #[test]
+    fn active_agent_matrix_counts_only_dispatchable_queued_runs() {
         let dir = std::env::temp_dir().join(format!(
             "router-load-{}-{}",
             std::process::id(),
@@ -648,6 +689,18 @@ mod legacy_suite_tests {
             "running",
             Some("gpt-6.1-sol"),
         );
+        // A different, idle thread contributes its first unheld run only.
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_runs SET thread_id = 'warm' WHERE run_id = 'run-warm';
+             INSERT INTO orchestration_v2_projection_runs
+             (run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id)
+             VALUES ('held', 'idle', 1, 'codex', 'queued', '', '{\"queueHeld\":true}', 'codex'),
+                    ('first', 'idle', 2, 'codex', 'queued', '', '{}', 'codex'),
+                    ('extra', 'idle', 3, 'claudeAgent', 'queued', '', '{}', 'claudeAgent'),
+                    ('behind-warm', 'warm', 2, 'codex', 'queued', '', '{}', 'codex'),
+                    ('rotation', 'th', 2, 'codex', 'queued', '', '{}', 'codex');",
+        )
+        .unwrap();
         db.close().unwrap();
 
         let before = std::fs::read(&file).unwrap();
@@ -664,7 +717,7 @@ mod legacy_suite_tests {
             ("kid-sonnet", "claudeAgent", Some("claude-sonnet-5-5")),
             ("kid-unknown", "claudeAgent", None),
             ("agy-running", "antigravity", None),
-            ("run-c-next", "claudeAgent", Some("claude-sonnet-5-5")),
+            ("first", "codex", None),
             ("pt-codex", "codex", Some("gpt-6.1-sol")),
             ("pt-codex-kid", "codex", Some("gpt-6-astra")),
             ("run-warm", "codex", Some("gpt-6.1-sol")),
