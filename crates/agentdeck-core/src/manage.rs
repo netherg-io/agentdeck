@@ -1411,6 +1411,7 @@ mod tests {
         reg.plugins.insert(PLUGIN_ROUTER.into(), true);
         apply_changes(&plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap()).unwrap();
         let on = fs::read_to_string(&file).unwrap();
+        let again = plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap();
         let _ = fs::remove_dir_all(dir);
 
         assert!(off.contains(QUOTA_BLOCK), "{off}");
@@ -1418,6 +1419,7 @@ mod tests {
             !on.contains(QUOTA_BLOCK) && on.starts_with("Owner rule\n"),
             "{on}"
         );
+        assert!(again.is_empty(), "plan must converge");
     }
 
     #[test]

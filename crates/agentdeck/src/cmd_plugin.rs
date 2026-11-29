@@ -76,8 +76,9 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             plugins::apply_all(paths, &name, true, &changes)?;
-            plugins::sync_managed_blocks(paths, &home)?;
+            // Skills first: a malformed managed block must not leave them unsynced.
             plugins::sync_plugin_skills(paths, &home)?;
+            plugins::sync_managed_blocks(paths, &home)?;
             println!("enabled {name}");
             Ok(())
         }
@@ -98,8 +99,9 @@ pub fn run(paths: &Paths, cmd: PluginCmd) -> anyhow::Result<()> {
                 return Ok(());
             }
             plugins::apply_all(paths, &name, false, &changes)?;
-            plugins::sync_managed_blocks(paths, &home)?;
+            // Skills first: a malformed managed block must not leave them unsynced.
             plugins::sync_plugin_skills(paths, &home)?;
+            plugins::sync_managed_blocks(paths, &home)?;
             println!("disabled {name} (data kept)");
             Ok(())
         }

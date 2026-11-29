@@ -29,13 +29,13 @@ pub const PLUGINS: [&str; 7] = [
     PLUGIN_APPROVER,
 ];
 
-/// agent-process instruction block. Every mention of the launcher lives here
-/// so disabling the plugin or uninstalling agentdeck leaves no stale rules;
-/// the general process-ownership policy stays hand-written.
 /// Marker of the delegation rule used while the router is off.
 pub const QUOTA_MARKER: &str = "delegation-quota";
 pub const QUOTA_BLOCK: &str = "Before each `delegate_task`, call the agentdeck MCP tool `quota_check` with the target `providerInstanceId` and model. On `available: false`, pick another instance or model, or wait for the reset it reports.";
 
+/// agent-process instruction block. Every mention of the launcher lives here
+/// so disabling the plugin or uninstalling agentdeck leaves no stale rules;
+/// the general process-ownership policy stays hand-written.
 pub const AGENT_PROCESS_BLOCK: &str = "Start long-running processes (dev/preview/watch servers, daemons) only with `agent-process start --name <name> --cwd <project> -- <command>`; its record is the launch proof for the process rules. Inspect with `agent-process list` / `status <id>`, stop your own or your child's with `agent-process stop <id>`; `--force` on another session's process only with explicit user approval.";
 
 pub fn is_known(name: &str) -> bool {
