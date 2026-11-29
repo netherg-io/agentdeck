@@ -2342,20 +2342,21 @@ fn build_route_output(
         {
             *counts.entry(kind).or_insert(0) += 1;
         }
-        let reasons = counts
+        let mut reasons = counts
             .iter()
             .map(|(kind, count)| format!("{count} {kind}"))
             .collect::<Vec<_>>();
-        if reasons.is_empty() {
-            // No per-candidate gate failed: the shortage is capacity-wide.
-            if current_cfg.instance_limits.is_empty() {
-                "no adequate model with enough quota".into()
+        // Candidates that passed every per-candidate gate lost to a
+        // capacity-wide shortage; name it next to the gate counts.
+        let unexplained = ranking.len() - counts.values().sum::<usize>();
+        if unexplained > 0 {
+            reasons.push(if current_cfg.instance_limits.is_empty() {
+                format!("{unexplained} without enough quota")
             } else {
-                "no adequate model with enough quota and an available instance slot".into()
-            }
-        } else {
-            format!("no eligible model ({})", reasons.join(", "))
+                format!("{unexplained} without enough quota or a free instance slot")
+            });
         }
+        format!("no eligible model ({})", reasons.join(", "))
     };
     out.insert("reason".into(), Value::from(reason));
     out.insert(
