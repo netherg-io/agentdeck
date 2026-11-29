@@ -737,7 +737,9 @@ enum Shape {
     OpenCode,
 }
 
-fn json_targets(paths: &Paths, home: &Path) -> anyhow::Result<Vec<(PathBuf, Shape)>> {
+/// A broken T3 settings file only skips the Antigravity targets (noted), never
+/// the Claude/Codex/OpenCode registration.
+fn json_targets(paths: &Paths, home: &Path, notes: &mut Vec<String>) -> Vec<(PathBuf, Shape)> {
     let mut out = vec![(home.join(".claude.json"), Shape::Claude)];
     // Registered secondaries plus any other `~/.claude-*` profile, like the
     // skill and hook targets.
@@ -763,12 +765,11 @@ fn json_targets(paths: &Paths, home: &Path) -> anyhow::Result<Vec<(PathBuf, Shap
         .unwrap_or_else(|| oc.join("opencode.json"));
     out.push((file, Shape::OpenCode));
     out.retain(|(path, _)| path.parent().is_some_and(Path::is_dir));
-    out.extend(
-        crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))?
-            .into_iter()
-            .map(|(_, path)| (path, Shape::Agy)),
-    );
-    Ok(out)
+    match crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home)) {
+        Ok(configs) => out.extend(configs.into_iter().map(|(_, path)| (path, Shape::Agy))),
+        Err(e) => notes.push(format!("T3 Antigravity skipped: {e:#}")),
+    }
+    out
 }
 
 fn originals_path(paths: &Paths) -> PathBuf {
@@ -823,7 +824,7 @@ pub fn plan_register(
     let mut notes = Vec::new();
     let mut originals = read_originals(paths);
     let before = originals.clone();
-    for (path, shape) in json_targets(paths, home)? {
+    for (path, shape) in json_targets(paths, home, &mut notes) {
         let (old, agy_config) = if shape == Shape::Agy {
             match crate::agy::read_mcp_config(&path) {
                 Ok((old, config)) => (old, Some(config)),

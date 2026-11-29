@@ -1212,7 +1212,7 @@ pub fn plan_mcp_sync(
             changes.push(c);
         }
     }
-    let (codex_change, skipped) =
+    let (codex_change, mut skipped) =
         plan_codex_mcp(&codex_config(home), &canonical, state_dir, prune)?;
     changes.extend(codex_change);
     if let Some(mut entry) = canonical
@@ -1224,8 +1224,21 @@ pub fn plan_mcp_sync(
     {
         entry.shift_remove("type");
         let entry = Value::Object(entry);
-        for (_, path) in crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))? {
-            let (old, mut config) = crate::agy::read_mcp_config(&path)?;
+        // A broken T3 settings file or profile config is skipped, never
+        // blocking the Claude/Codex sync planned above.
+        let configs = crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))
+            .unwrap_or_else(|e| {
+                skipped.push(format!("T3 Antigravity ({e:#})"));
+                Vec::new()
+            });
+        for (_, path) in configs {
+            let (old, mut config) = match crate::agy::read_mcp_config(&path) {
+                Ok(read) => read,
+                Err(e) => {
+                    skipped.push(format!("{e:#}"));
+                    continue;
+                }
+            };
             let server = &mut config["mcpServers"][crate::manage::SERVER_NAME];
             if *server == entry {
                 continue;
@@ -2223,6 +2236,59 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn broken_t3_antigravity_config_is_skipped_not_fatal() {
+        let _env = crate::plugins::test_env_lock();
+        let fx = mcp_fixture();
+        fs::write(
+            fx.home.join(".claude.json"),
+            r#"{"mcpServers":{"agentdeck":{"type":"stdio","command":"/bin/agentdeck","args":["mcp-server"]}}}"#,
+        )
+        .unwrap();
+        let root = fx.home.join(".t3");
+        let settings = crate::t3::settings_file(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+
+        // Malformed T3 settings: sync and registration still plan the rest.
+        fs::write(&settings, "{not json").unwrap();
+        let (_, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert!(
+            skipped.iter().any(|s| s.starts_with("T3 Antigravity")),
+            "{skipped:?}"
+        );
+        let (_, notes) =
+            crate::manage::plan_register(&fx.paths, &fx.home, Path::new("/bin/agentdeck"), true)
+                .unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("T3 Antigravity")),
+            "{notes:?}"
+        );
+
+        // One malformed profile is skipped; the other profile is still synced.
+        fs::write(
+            &settings,
+            r#"{"providerInstances":{"antigravity":{"driver":"antigravity"},"antigravity_2":{"driver":"antigravity"}}}"#,
+        )
+        .unwrap();
+        let cfg = |id| {
+            crate::t3::antigravity_profile_dir(&root, id)
+                .unwrap()
+                .join("config/mcp_config.json")
+        };
+        let (bad, good) = (cfg("antigravity"), cfg("antigravity_2"));
+        fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        fs::write(&bad, "[1]").unwrap();
+        let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert!(
+            skipped.iter().any(|s| s.contains("antigravity")),
+            "{skipped:?}"
+        );
+        apply_changes(&changes).unwrap();
+        assert_eq!(fs::read_to_string(&bad).unwrap(), "[1]");
+        let json: Value = serde_json::from_slice(&fs::read(&good).unwrap()).unwrap();
+        assert!(json["mcpServers"]["agentdeck"].is_object());
     }
 
     #[test]
