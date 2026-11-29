@@ -364,7 +364,7 @@ const PLUGIN_SKILLS: [(&str, &[(&str, &str)]); 3] = [
 /// (`shipped_skills_revision_is_bumped` pins the content hash). A build never
 /// rewrites skills that a build with a higher revision wrote, so a stale
 /// daemon or MCP server left running after an upgrade cannot roll them back.
-pub const PLUGIN_SKILLS_REV: u64 = 10;
+pub const PLUGIN_SKILLS_REV: u64 = 11;
 const PLUGIN_SKILLS_REV_FILE: &str = ".rev";
 
 fn stored_plugin_skills_rev(dir: &Path) -> u64 {
@@ -1351,7 +1351,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((PLUGIN_SKILLS_REV, hash), (10, 0xba27_16c5_c843_3cb5));
+        assert_eq!((PLUGIN_SKILLS_REV, hash), (11, 0xc69b_2a76_3a0e_c874));
     }
 
     /// Every file, link and dir under `root` except agentdeck's own config

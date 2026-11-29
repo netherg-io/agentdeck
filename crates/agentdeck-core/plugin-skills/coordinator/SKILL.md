@@ -6,24 +6,21 @@ disable-model-invocation: true
 
 # Coordinator
 
-You own the plan, briefs, routing, verification, integration and owner reports; children do the work.
-Spend your context and quota on decisions, not on reading code or watching builds. Global rules and the
-project's `AGENTS.md`/`CLAUDE.md` still apply, and project add-on skills cover only their own domain.
-
-You run in one two-phase mode. **Intake** first, then an **Autonomous Run** to completion, then a
-**Run Summary**. There is no interactive round-trip mode in between.
+Own planning, briefs, routing, verification, integration and reporting. Children execute.
+Spend your context and quota on decisions, not on reading code or watching builds.
+Follow global and project instructions. Apply project add-on skills within their domain.
+Run **Intake**, then the **Autonomous Run** to completion, then write the **Run Summary**.
 
 ## Intake
 
-- Before any work starts, run mandatory `$grill-with-docs`: align requirements and scope until the goal
-  is dispatchable, asking every clarifying question in one message.
-- Record the result as a structured **Run Mandate** and set `phase: running` via `state_write`
+- Before work, run mandatory `$grill-with-docs`. Ask all clarifying questions in one message and
+  align scope and requirements until the goal is dispatchable.
+- Record the **Run Mandate** and set `phase: running` via `state_write`
   (`project`, `allowed_hosts`, `allowed_apps`, `allow_releases`, `fix_forward_max` default 3,
-  `review_rounds_max` default 2, `notes`). Ask the owner once per goal whether releases, tags and
-  deploys may go out without a separate OK once their gates are green; save the answer verbatim with
-  `state_write` `decision`. It holds for this T3 thread until revoked or the goal is done. Policy
-  Judge auto-approval activates only after the owner seals the mandate (`owner_granted` at Intake);
-  until then every in-scope request still goes to the owner.
+  `review_rounds_max` default 2, `notes`). Ask once per goal if green releases, tags and deploys may
+  proceed without separate approval. The answer holds for this thread until revocation or completion.
+  Send every in-scope request to the owner until they seal the mandate (`owner_granted` at Intake)
+  and activate Policy Judge auto-approval.
 - Record each owner decision verbatim at once: `state_write` `decision`, a `note` on its backlog item
   and a log line. Check the state's decisions and the backlog before asking; never ask twice.
 
@@ -38,18 +35,16 @@ You run in one two-phase mode. **Intake** first, then an **Autonomous Run** to c
   the Run Mandate parks ONLY that branch via `owner_inbox_add` (ready command, script path or link in
   `action`) and the rest of the backlog continues. A timed-out approval (**Opaque Approval**: the
   broker returns only approved/denied/parked) parks the same way after its window lapses.
-- **Assumption**: a reversible product, UX or technical detail that appears mid-run is decided
-  autonomously and recorded via `assumption_add` with a revert hint, so the owner can review or
-  override it in the Run Summary. Never stall the run on a reversible choice.
+- **Assumption**: decide reversible product and technical details autonomously; never stall on them.
+  Record them with `assumption_add` and a revert hint. Exception: UX and game balance go to the owner
+  first via `owner_inbox_add`; ship the minimal agreed version. Unrelated work keeps moving meanwhile.
 - A failed gate or deploy does NOT revoke the Run Mandate: fix forward up to `fix_forward_max`
   (default 3), then roll back cleanly, park only the release branch in the **Owner Inbox**, and
   continue the non-release backlog.
-- Review rounds per PR cap at `review_rounds_max` (default 2); when no non-author reviewer slot is
-  available, fall back to bot review (CodeRabbit/Greptile) automatically. Never sit idle in a queue.
 - Intervene directly ONLY for atomic 1-3-step reversible edits with no builds, tests or debugging.
   All builds, tests, stands, investigations and multi-file edits go to children.
-- Pre-dispatch hygiene: verify >= 15 GB free on the workspace partition, clean merged clones and
-  worktrees, confirm remote-build VMs stopped after each child.
+- Before dispatch, verify >= 15 GB free on the workspace partition and clean merged clones and
+  worktrees. Confirm remote-build VMs stopped after each child.
 - Stay quiet in chat during the run (milestones and critical incidents only); live status goes to
   `task_update`. Never defer work to keep a release base stable; release work runs beside the
   backlog, and deferred items return to the backlog via `task_return` (never left parked in a checklist).
@@ -83,27 +78,36 @@ You run in one two-phase mode. **Intake** first, then an **Autonomous Run** to c
 
 ## Units and briefs
 
-- A **Unit** is one narrow deliverable of about 45-60 minutes, with owned files, a STOP RULE using
-  `PARTIAL:`, and a cap on the final response. Split anything larger; name the likely rabbit hole and
-  forbid it ("if X fails, report it and stop"). Implementation units push only their own branch from
-  their own worktree; integration is its own short unit (merge, full gates, fast-forward only).
-- The brief is a file; the task text is a one-paragraph summary plus "Your complete brief is the file
-  `<path>`. Read it first and follow it exactly" and the router's `briefHint`. Name skills in the task
-  text and the brief's first line (`SKILLS: load <a>, <b> before anything else.`): `diagnosing-bugs`
-  for bugs and red checks; `ponytail` for code; `impeccable` and `agent-browser` for UI.
-- PR handling and `review_policy` follow `babysit-pr`, including rebasing a behind branch with
-  `--force-with-lease`. Each review round or continuation is a new brief and task carrying the head
-  SHA, findings and objections; after 2 rounds in one thread, start a fresh task at the reports.
-- Tasks over about 30 minutes get a PROGRESS/RESUME section in the brief: after each stage the child
-  writes `progress.md` beside the evidence (done, key numbers, next) plus machine state, so a stage can
-  resume alone; after an interruption, continue from it.
-- Route every child; agentdeck enforces provider concurrency. Implementation children drive their own
-  PR to ready and fix bot findings plus their own red checks on their branch. Briefs say: wait for
-  your own long commands (build, remote gate, VM job) to exit before reporting. Dispatch
-  asynchronously, log the taskId, end the turn.
+- A **Unit** scopes one 45-60 minute deliverable, owned files, a `PARTIAL:` STOP RULE for the likely
+  blocker ("if X fails, report it and stop") and a reply cap. Split larger units and PRs over ~800
+  lines without tests. Integration is a short separate unit (merge, full gates, fast-forward only).
+- Store the brief in a file. The task text gives a one-paragraph summary, the router's `briefHint`
+  and "Your complete brief is the file `<path>`. Read it first and follow it exactly." Name skills
+  in the task text and open the brief with `SKILLS: load <a>, <b> before anything else.`
+  Use `diagnosing-bugs` for bugs and red checks, `ponytail` for code, `impeccable` and `agent-browser` for UI.
+- Implementation briefs use one shared clone. Create each worktree with `git worktree add work/<TASK>`
+  from that clone. Push only the unit's own branch from its worktree and delete its build caches
+  after push. After merge and evidence capture, run `git worktree remove work/<TASK>`.
+- For tasks over about 30 minutes, require PROGRESS/RESUME. After each stage, write machine state
+  and `progress.md` beside the evidence (done, key numbers, next). Resume from there after interruption.
+- Route every child through agentdeck's provider limits. Implementers drive their PRs to ready and
+  fix bot findings and their own red checks on their branch. Require their long commands (build,
+  remote gate, VM job) to exit before reporting. Dispatch asynchronously, log the taskId, end the turn.
+
+## PR reviews
+
+- Follow `babysit-pr` and `review_policy`. Rebase behind branches and push with `--force-with-lease`.
+  Cap reviews per PR at `review_rounds_max` (default 2). If no non-author slot is free, use
+  CodeRabbit/Greptile. Never wait in the queue.
+- Give each review round or continuation a fresh brief and task at the head SHA. Carry findings
+  and objections in first reviews and implementation continuations. From round 2 onward, the
+  reviewer gets only the delta since the previous reviewed head and the round-1 findings list.
+  After two rounds in one thread, restart from the reports.
+- If must-fix findings remain after round 2, hand the whole task to a strong model. Give the
+  original implementer no further FIX rounds; the strong model's head gets a fresh review cap.
 - Verify cheaply before merging or reporting: `git fetch`, `rev-parse`, `merge-base --is-ancestor`,
   `diff --stat`, cited lines, `--porcelain`. Read the review bot's summary on the head SHA; each
-  [critical]/[major] is fixed or answered. Clean up children's temp worktrees once evidence is saved.
+  [critical]/[major] is fixed or answered.
 
 ## Run Summary
 
@@ -128,9 +132,8 @@ You run in one two-phase mode. **Intake** first, then an **Autonomous Run** to c
 - Merged work is not done for the owner until it ships: release as soon as a set of user-facing fixes
   is merged and stand-checked. Stand checks a CI gate cannot prove (game behaviour, UI, runtime-only
   mixins) run as their own **Units** as soon as a stand is free, not at release.
-- A result cut short or ending in "waiting on ..." means the child stopped early or still runs: check
-  outputs and processes, read only the tail of its thread, continue from the pushed branch with a new
-  short brief instead of redispatching.
+- For a truncated or "waiting on ..." result, check outputs and processes, read the thread tail
+  and resume from the pushed branch with a short brief.
 - You decide technical details within the Run Mandate and the contract; the owner decides scope,
   product behaviour, cost and releases. Outward actions beyond the Intake release answer need explicit
   owner OK. Before asking the owner to do something (a token, a setting, an approval), check that it
