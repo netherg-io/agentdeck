@@ -1977,19 +1977,16 @@ struct RoutingSnapshot {
     failures: std::collections::HashMap<String, crate::load::InstanceFailures>,
 }
 
-fn read_routing_snapshot(
-    env: &Env,
-    usage_path: &std::path::Path,
-    fallback_now: f64,
-) -> anyhow::Result<RoutingSnapshot> {
+fn read_routing_snapshot(env: &Env, fallback_now: f64) -> anyhow::Result<RoutingSnapshot> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(fallback_now);
-    let usage = parse_usage_state(usage_path)
+    let current_cfg = load_router_config(env)?;
+    let usage_path = usage_state_path(env, &current_cfg);
+    let usage = parse_usage_state(&usage_path)
         .map_err(|e| anyhow::anyhow!("cannot read usage state {}: {e}", usage_path.display()))?;
     let mut load = read_active_agents(&env.home.join(".t3/userdata/statev2.sqlite"));
-    let current_cfg = load_router_config(env)?;
     let mut pending = std::collections::HashMap::new();
     let mut capacity_error = None;
     if !current_cfg.instance_limits.is_empty() {
@@ -2017,13 +2014,11 @@ fn read_routing_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 fn build_route_output(
-    cfg: &RouterConfig,
     measured: &Measured,
     snapshot: &RoutingSnapshot,
     favorites: &[(String, String, Option<String>)],
     unprofiled: &[String],
     source: Option<&str>,
-    source_warning: Option<&str>,
     task: &str,
     requested: Option<&ValidatedTarget>,
     exclude: &[String],
@@ -2037,6 +2032,10 @@ fn build_route_output(
     let jev_cache = if jev_hit { "hit" } else { "miss" };
     let now = snapshot.now;
     let current_cfg = &snapshot.current_cfg;
+    let source_warning = source
+        .filter(|s| !current_cfg.account.contains_key(*s))
+        .map(|s| format!("unknown source instance \"{s}\": no shared-quota protection"));
+    let usage = &snapshot.usage;
     let load = &snapshot.load;
     let pending = &snapshot.pending;
 
@@ -2129,7 +2128,7 @@ fn build_route_output(
         {
             policy_ban = Some("excluded for this route".to_string());
         }
-        let q = quota(cfg, measured, &snapshot.usage, load, provider, model, now);
+        let q = quota(current_cfg, measured, usage, load, provider, model, now);
         let failure = snapshot.failures.get(provider);
         if let Some(block) = failure.and_then(|f| f.quota_block_for(model))
             && !q.refilled_since(block, now)
@@ -2197,7 +2196,7 @@ fn build_route_output(
     }
     let (shared_w, paid_w, cheap_w, _) = routing_weights();
     let ranking = rank_candidates(
-        cfg,
+        current_cfg,
         candidates,
         difficulty,
         source,
@@ -2322,7 +2321,7 @@ fn build_route_output(
     out.insert(
         "sourceAccount".into(),
         source
-            .and_then(|s| cfg.account.get(s))
+            .and_then(|s| current_cfg.account.get(s))
             .cloned()
             .map(Value::String)
             .unwrap_or(Value::Null),
@@ -2516,13 +2515,6 @@ async fn route_batch_with_bases(
         }
     };
     let cfg = load_router_config(env)?;
-    let source_warning = match &source {
-        Some(s) if !cfg.account.contains_key(s) => Some(format!(
-            "unknown source instance \"{s}\": no shared-quota protection"
-        )),
-        _ => None,
-    };
-    let usage_path = usage_state_path(env, &cfg);
     let now_before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -2751,7 +2743,7 @@ async fn route_batch_with_bases(
             })
             .collect());
     }
-    let snapshot = read_routing_snapshot(env, &usage_path, now_before)?;
+    let snapshot = read_routing_snapshot(env, now_before)?;
     let measured = codex_costs(env);
 
     let mut out = Vec::with_capacity(slots.len());
@@ -2768,13 +2760,11 @@ async fn route_batch_with_bases(
                 channel,
             } => {
                 out.push(build_route_output(
-                    &cfg,
                     &measured,
                     &snapshot,
                     &favorites,
                     &unprofiled,
                     source.as_deref(),
-                    source_warning.as_deref(),
                     &task,
                     requested.as_ref(),
                     &exclude,
@@ -2802,13 +2792,11 @@ async fn route_batch_with_bases(
                         (false, queued.cost)
                     };
                     out.push(build_route_output(
-                        &cfg,
                         &measured,
                         &snapshot,
                         &favorites,
                         &unprofiled,
                         source.as_deref(),
-                        source_warning.as_deref(),
                         &task,
                         requested.as_ref(),
                         &exclude,
@@ -2926,12 +2914,6 @@ async fn run_inner(argv: Vec<String>) -> anyhow::Result<i32> {
             eprintln!("{e}");
             return Ok(1);
         }
-    };
-    let source_warning = match &source {
-        Some(s) if !cfg.account.contains_key(s) => Some(format!(
-            "unknown source instance \"{s}\": no shared-quota protection"
-        )),
-        _ => None,
     };
     let usage_path = usage_state_path(&env, &cfg);
     let now = std::time::SystemTime::now()
@@ -3059,15 +3041,13 @@ async fn run_inner(argv: Vec<String>) -> anyhow::Result<i32> {
     )
     .await?;
     // Re-read quota/load snapshots after Jev before ranking.
-    let snapshot = read_routing_snapshot(&env, &usage_path, now)?;
+    let snapshot = read_routing_snapshot(&env, now)?;
     let out = build_route_output(
-        &cfg,
         &measured,
         &snapshot,
         &favorites,
         &unprofiled,
         source.as_deref(),
-        source_warning.as_deref(),
         &task,
         requested.as_ref(),
         &exclude,
@@ -3816,6 +3796,13 @@ mod gateway_tests {
     async fn dynamic_openrouter_server(
         expected_calls: usize,
     ) -> (String, MockServerHandle<Vec<Value>>) {
+        dynamic_openrouter_server_with_callback(expected_calls, || {}).await
+    }
+
+    async fn dynamic_openrouter_server_with_callback(
+        expected_calls: usize,
+        before_reply: impl Fn() + Send + 'static,
+    ) -> (String, MockServerHandle<Vec<Value>>) {
         use std::io::Write;
         use std::sync::atomic::AtomicBool;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3832,6 +3819,7 @@ mod gateway_tests {
                 let Ok((_, req_body)) = read_mock_http_request(&mut stream) else {
                     break;
                 };
+                before_reply();
                 let parsed: Value = serde_json::from_slice(&req_body).unwrap();
                 // Encode task index (0..3) into `size.score` so tests can verify
                 // per-launch ordering matches the input launches.
@@ -3891,6 +3879,66 @@ mod gateway_tests {
                 handle: Some(handle),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn route_batch_refreshes_quota_account_and_usage_path_after_judgment() {
+        let (dir, env) = setup_batch_env("refresh-quota-mapping");
+        let router_json = dir.join("router.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&router_json).unwrap()).unwrap();
+        let usage_path = dir.join("new-usage.json");
+        let mut usage: Value = serde_json::from_slice(
+            &std::fs::read(env.state_home.join("ai-usage/state.json")).unwrap(),
+        )
+        .unwrap();
+        usage["accounts"][0]["id"] = Value::from("codex-next");
+        for window in usage["accounts"][0]["windows"].as_array_mut().unwrap() {
+            window["remaining_percent"] = Value::from(0);
+        }
+        std::fs::write(&usage_path, usage.to_string()).unwrap();
+        cfg["usageStatePath"] = serde_json::json!(usage_path);
+        cfg["accounts"].as_object_mut().unwrap().remove("codex");
+        cfg["accounts"]["codex-next"] = serde_json::json!({
+            "instances": ["codex", "excluded-instance"],
+            "usageProvider": "codex",
+            "usageId": "codex-next"
+        });
+        let (openrouter, srv) = dynamic_openrouter_server_with_callback(1, move || {
+            std::fs::write(&router_json, cfg.to_string()).unwrap();
+        })
+        .await;
+        let results = route_batch_with_bases(
+            &env,
+            &[serde_json::json!({
+                "tool": "mcp__t3-code__delegate_task",
+                "input": {"task": "[route:exclude=excluded-instance] Implement parser"}
+            })],
+            BatchOptions {
+                source: Some("codex".into()),
+                ..BatchOptions::default()
+            },
+            &JevBases {
+                openrouter,
+                vercel: VERCEL_BASE.into(),
+            },
+            Some("test-key"),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv.finish().await.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+        let codex = results[0]["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == "codex")
+            .unwrap();
+        assert_eq!(codex["policyBan"], "excluded for this route");
+        assert_eq!(codex["allowed"], false, "{codex}");
+        assert_eq!(codex["account"], "codex-next");
+        assert_eq!(results[0]["sourceAccount"], "codex-next");
     }
 
     #[tokio::test]
