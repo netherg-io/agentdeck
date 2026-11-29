@@ -119,13 +119,19 @@ impl RunMandate {
     /// Same scope (everything except the grant and revoke flags).
     pub fn same_scope(&self, other: &Self) -> bool {
         self.project == other.project
-            && self.allowed_hosts == other.allowed_hosts
-            && self.allowed_apps == other.allowed_apps
+            && same_members(&self.allowed_hosts, &other.allowed_hosts)
+            && same_members(&self.allowed_apps, &other.allowed_apps)
             && self.allow_releases == other.allow_releases
             && self.fix_forward_max == other.fix_forward_max
             && self.review_rounds_max == other.review_rounds_max
             && self.notes == other.notes
     }
+}
+
+/// Allowlists authorize by membership, so order and repeats do not matter.
+fn same_members(a: &[String], b: &[String]) -> bool {
+    use std::collections::BTreeSet;
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
 }
 
 impl Default for RunMandate {
@@ -1829,6 +1835,7 @@ mod tests {
             .revoked
         };
         assert!(resend(vec!["staging".into(), "prod".into()]));
+        assert!(resend(vec!["prod".into(), "staging".into()]));
         assert!(!resend(vec!["staging".into()]));
         assert_eq!(
             m.allowed_hosts,
