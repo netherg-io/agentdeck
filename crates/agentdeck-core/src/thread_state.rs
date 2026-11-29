@@ -110,7 +110,7 @@ pub struct RunMandate {
     #[serde(default)]
     pub owner_granted: bool,
     /// Set by the owner's Revoke: the mandate is no longer a pending grant
-    /// request. Cleared by Grant; a new mandate write starts a new request.
+    /// request. Cleared by Grant or by a mandate write with a changed scope.
     #[serde(default)]
     pub revoked: bool,
 }
@@ -1814,7 +1814,8 @@ mod tests {
         let m = s.mandate.unwrap();
         assert!(!m.owner_granted);
         assert!(m.revoked);
-        // Re-sending the same scope keeps the revoke; a new scope is a new request.
+        // Re-sending the same scope keeps the revoke; a new scope is a new
+        // request.
         let resend = |hosts: Vec<String>| {
             set_run_meta(
                 &paths,
