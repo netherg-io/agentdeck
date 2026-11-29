@@ -370,6 +370,7 @@ coord-mandate = Run Mandate
 coord-mandate-none = No mandate yet.
 coord-mandate-granted = Granted
 coord-mandate-pending = Not granted
+coord-mandate-revoked = Revoked
 coord-grant = Grant mandate
 coord-revoke = Revoke mandate
 coord-mandate-project = Project

@@ -109,6 +109,29 @@ pub struct RunMandate {
     /// and never settable as a trusted grant through ordinary state writes.
     #[serde(default)]
     pub owner_granted: bool,
+    /// Set by the owner's Revoke: the mandate is no longer a pending grant
+    /// request. Cleared by Grant or by a mandate write with a changed scope.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+impl RunMandate {
+    /// Same scope (everything except the grant and revoke flags).
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.project == other.project
+            && same_members(&self.allowed_hosts, &other.allowed_hosts)
+            && same_members(&self.allowed_apps, &other.allowed_apps)
+            && self.allow_releases == other.allow_releases
+            && self.fix_forward_max == other.fix_forward_max
+            && self.review_rounds_max == other.review_rounds_max
+            && self.notes == other.notes
+    }
+}
+
+/// Allowlists authorize by membership, so order and repeats do not matter.
+fn same_members(a: &[String], b: &[String]) -> bool {
+    use std::collections::BTreeSet;
+    a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
 }
 
 impl Default for RunMandate {
@@ -123,6 +146,7 @@ impl Default for RunMandate {
             notes: String::new(),
             granted_at: String::new(),
             owner_granted: false,
+            revoked: false,
         }
     }
 }
@@ -548,7 +572,13 @@ pub fn apply_state_update(
         if let Some(p) = update.phase {
             data.phase = p;
         }
-        if let Some(m) = update.mandate {
+        if let Some(mut m) = update.mandate {
+            // Re-sending the same scope keeps the owner's revoke; only a
+            // changed scope is a new grant request.
+            m.revoked = data
+                .mandate
+                .as_ref()
+                .is_some_and(|old| old.revoked && old.same_scope(&m));
             data.mandate = Some(m);
         }
         // A finished or reset run never keeps a live owner grant: a later
@@ -614,19 +644,13 @@ pub fn grant_mandate_if_matches(
         if data.phase == RunPhase::Completed {
             anyhow::bail!("thread {thread_id:?} is completed: start a new run instead");
         }
-        if m.project != expected.project
-            || m.allowed_hosts != expected.allowed_hosts
-            || m.allowed_apps != expected.allowed_apps
-            || m.allow_releases != expected.allow_releases
-            || m.fix_forward_max != expected.fix_forward_max
-            || m.review_rounds_max != expected.review_rounds_max
-            || m.notes != expected.notes
-        {
+        if !m.same_scope(expected) {
             anyhow::bail!(
                 "thread {thread_id:?} mandate changed since it was shown: re-check before granting"
             );
         }
         m.owner_granted = true;
+        m.revoked = false;
         Ok(())
     })
 }
@@ -644,6 +668,7 @@ pub fn revoke_mandate(
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("thread {thread_id:?} has no mandate to revoke"))?;
         m.owner_granted = false;
+        m.revoked = true;
         Ok(())
     })
 }
@@ -1781,10 +1806,52 @@ mod tests {
         )
         .unwrap();
         assert!(grant_mandate_if_matches(&paths, None, "t", &shown).is_err());
-        // Revoke clears only the flag.
+        // Revoke clears only the grant and marks the mandate revoked.
         let s = revoke_mandate(&paths, None, "t").unwrap();
         let m = s.mandate.unwrap();
         assert!(!m.owner_granted);
+        assert!(m.revoked);
+        // Re-sending the same scope keeps the revoke; a new scope is a new
+        // request.
+        let resend = |hosts: Vec<String>| {
+            set_run_meta(
+                &paths,
+                None,
+                "t",
+                Some(RunPhase::Running),
+                Some(RunMandate {
+                    owner_granted: false,
+                    allowed_hosts: hosts,
+                    ..granted_mandate()
+                }),
+                None,
+                false,
+            )
+            .unwrap()
+            .mandate
+            .unwrap()
+            .revoked
+        };
+        assert!(resend(vec!["staging".into(), "prod".into()]));
+        assert!(resend(vec!["prod".into(), "staging".into()]));
+        assert!(!resend(vec!["staging".into()]));
+        // A caller cannot carry `revoked: true` onto a changed scope either.
+        let s = revoke_mandate(&paths, None, "t").unwrap();
+        let mut edited = s.mandate.unwrap();
+        edited.allowed_hosts.push("qa".into());
+        let edited = set_run_meta(
+            &paths,
+            None,
+            "t",
+            Some(RunPhase::Running),
+            Some(edited),
+            None,
+            false,
+        )
+        .unwrap()
+        .mandate
+        .unwrap();
+        assert!(!edited.revoked);
         assert_eq!(
             m.allowed_hosts,
             vec!["staging".to_string(), "prod".to_string()]

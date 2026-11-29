@@ -377,6 +377,7 @@ coord-mandate = Мандат запуска
 coord-mandate-none = Мандата пока нет.
 coord-mandate-granted = Выдан
 coord-mandate-pending = Не выдан
+coord-mandate-revoked = Отозван
 coord-grant = Выдать мандат
 coord-revoke = Отозвать мандат
 coord-mandate-project = Проект

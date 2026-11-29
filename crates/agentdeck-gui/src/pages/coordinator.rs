@@ -269,6 +269,9 @@ fn mandate_block<'a>(
     let mut col = column![st::caption(fl!(loader(), "coord-mandate"))].spacing(4);
     let (state, tone) = if m.owner_granted {
         (fl!(loader(), "coord-mandate-granted"), st::Tone::Ok)
+    } else if m.revoked {
+        // Not a pending request; Grant stays available to undo the revoke.
+        (fl!(loader(), "coord-mandate-revoked"), st::Tone::Neutral)
     } else {
         (fl!(loader(), "coord-mandate-pending"), st::Tone::Warn)
     };
@@ -720,11 +723,11 @@ fn needs_attention(c: &CoordRow) -> bool {
     if c.deleted {
         return false;
     }
-    let actionable_mandate = c
-        .state
-        .mandate
-        .as_ref()
-        .is_some_and(|m| m.owner_granted || !matches!(c.state.phase, RunPhase::Completed));
+    // A granted mandate stays revocable; an ungranted one is a pending
+    // request unless the owner revoked it or the run completed.
+    let actionable_mandate = c.state.mandate.as_ref().is_some_and(|m| {
+        m.owner_granted || (!m.revoked && !matches!(c.state.phase, RunPhase::Completed))
+    });
     actionable_mandate || c.state.open_inbox_count() > 0
 }
 
