@@ -1500,6 +1500,12 @@ mod tests {
         crate::changes::apply_changes(&changes).unwrap();
         let text = std::fs::read_to_string(&settings).unwrap();
         assert!(!text.contains("route hook"), "{text}");
+        assert!(
+            plan_hooks_disable(&home, &paths, &exe, &paths.state_dir)
+                .unwrap()
+                .is_empty(),
+            "plan must converge"
+        );
     }
 
     #[test]
