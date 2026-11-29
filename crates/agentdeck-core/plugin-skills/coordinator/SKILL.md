@@ -35,9 +35,9 @@ Run **Intake**, then the **Autonomous Run** to completion, then write the **Run 
   the Run Mandate parks ONLY that branch via `owner_inbox_add` (ready command, script path or link in
   `action`) and the rest of the backlog continues. A timed-out approval (**Opaque Approval**: the
   broker returns only approved/denied/parked) parks the same way after its window lapses.
-- **Assumption**: decide reversible product and technical details autonomously. Record them with
-  `assumption_add` and a revert hint for owner review or override. For UX or game-balance questions,
-  ask the owner first and ship the minimal agreed version. Keep unrelated work moving.
+- **Assumption**: decide reversible product and technical details autonomously; never stall on them.
+  Record them with `assumption_add` and a revert hint. Exception: UX and game balance go to the owner
+  first via `owner_inbox_add`; ship the minimal agreed version. Unrelated work keeps moving meanwhile.
 - A failed gate or deploy does NOT revoke the Run Mandate: fix forward up to `fix_forward_max`
   (default 3), then roll back cleanly, park only the release branch in the **Owner Inbox**, and
   continue the non-release backlog.
