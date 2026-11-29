@@ -358,8 +358,10 @@ pub fn plan_unpoint_binary(
     state_dir: &Path,
 ) -> anyhow::Result<Vec<crate::Change>> {
     let path = settings_file(t3_root);
-    let Ok(raw) = fs::read(&path) else {
-        return Ok(Vec::new());
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
     };
     let mut value = parse_settings_strict(&raw)?;
     let from = from.to_string_lossy();

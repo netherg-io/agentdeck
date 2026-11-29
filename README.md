@@ -171,7 +171,8 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
 - `ai-usage` — daemon unit for T3 subscription quotas and API-key balances.
 - `router` — model pool JSON and the delegation router. Disable points T3
   providers whose `binaryPath` is `~/.local/bin/claude-t3-shell` back at
-  `~/.local/bin/claude` before it removes that link.
+  `~/.local/bin/claude` (bare `claude` when that file is absent) before it
+  removes that link.
 - `agent-process` — supervised background processes with the same CLI and
   registry as the standalone script it replaces.
 - `imagegen` — `agentdeck imagegen` plus the `imagegen-gateway` skill, synced to

@@ -1096,10 +1096,17 @@ fn plan_disable_router(
     if !shell.is_empty()
         && let Ok(root) = crate::t3::t3_root()
     {
+        // The proxy's own default target; bare `claude` (T3's PATH) when absent.
+        let real = home.join(".local/bin/claude");
+        let real = if real.exists() {
+            real
+        } else {
+            PathBuf::from("claude")
+        };
         changes.extend(crate::t3::plan_unpoint_binary(
             &root,
             &crate::router::claude_t3_shell_link(home),
-            &home.join(".local/bin/claude"),
+            &real,
             &paths.state_dir,
         )?);
     }
@@ -1949,8 +1956,10 @@ mod tests {
 
     #[test]
     fn link_through_symlinked_dir_is_ours() {
-        let home = std::env::temp_dir().join(format!("agentdeck-linkdir-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
+        let g =
+            Guard(std::env::temp_dir().join(format!("agentdeck-linkdir-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&g.0);
+        let home = g.0.clone();
         fs::create_dir_all(home.join("real")).unwrap();
         let exe = home.join("real/agentdeck");
         fs::write(&exe, "").unwrap();
@@ -1959,7 +1968,6 @@ mod tests {
         std::os::unix::fs::symlink(home.join("cargo/agentdeck"), &link).unwrap();
         assert!(link_is_ours(&link, &exe));
         assert!(!link_is_ours(&link, &home.join("real/other")));
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1999,6 +2007,8 @@ mod tests {
                 .any(|l| l == "shell: installed")
         );
         // T3 providers launched through the link must not break on disable.
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::write(home.join(".local/bin/claude"), "").unwrap();
         let t3_settings = t3.join("userdata/settings.json");
         fs::create_dir_all(t3_settings.parent().unwrap()).unwrap();
         let shell = link.to_string_lossy().into_owned();
