@@ -630,9 +630,7 @@ pub struct QuotaWindow {
     pub pending: f64,
 }
 
-/// Google reports 5-hour and weekly buckets separately; a fresh 5-hour bucket
-/// is unusable while its family's weekly one is exhausted. The usage state
-/// keeps the raw figures for display, so the cap lives here.
+/// A short-window refill alone is insufficient evidence to clear a recent provider quota failure.
 pub fn cap_antigravity_short_windows(windows: &mut [QuotaWindow]) {
     fn family(key: &str) -> String {
         let key = key.to_lowercase();
@@ -910,6 +908,31 @@ pub struct Candidate {
     pub quota_provenance: QuotaProvenance,
 }
 
+impl Candidate {
+    pub(crate) fn exclusion_reason(&self) -> Option<(&'static str, String)> {
+        if let Some(ban) = &self.policy_ban {
+            return Some(("blocked by policy or capacity", ban.clone()));
+        }
+        if let Some(error) = &self.reasoning_error {
+            return Some(("missing usable reasoning controls", error.clone()));
+        }
+        if !self.allowed {
+            return Some((
+                "with insufficient quota",
+                "not enough current quota for this task size".into(),
+            ));
+        }
+        // A missing fit score is ineligible too.
+        if self.fit.partial_cmp(&MIN_FIT).is_none_or(|o| o.is_lt()) {
+            return Some((
+                "below minimum fit",
+                format!("fit {:.3} below {MIN_FIT}", self.fit),
+            ));
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Ranked {
     pub candidate: Candidate,
@@ -1060,22 +1083,8 @@ pub fn validate_target(ranking: &[Ranked], provider: &str, model: &str) -> Valid
     let Some(r) = r else {
         return deny("not an exact active favorite".into());
     };
-    if let Some(ban) = &r.candidate.policy_ban {
-        return deny(ban.clone());
-    }
-    if let Some(e) = &r.candidate.reasoning_error {
-        return deny(e.clone());
-    }
-    if !r.candidate.allowed {
-        return deny("not enough current quota for this task size".into());
-    }
-    // `!(fit >= MIN)` so NaN (unreachable: answers are validated) also denies.
-    if r.candidate
-        .fit
-        .partial_cmp(&MIN_FIT)
-        .is_none_or(|o| o == std::cmp::Ordering::Less)
-    {
-        return deny(format!("fit {:.3} below {MIN_FIT}", r.candidate.fit));
+    if let Some((_, reason)) = r.candidate.exclusion_reason() {
+        return deny(reason);
     }
     let best = match best {
         Some(b) => b,

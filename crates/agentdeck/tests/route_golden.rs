@@ -208,7 +208,7 @@ fn run_rust(
 
 /// Map Rust output back to the legacy Node shape for `UPDATE_GOLDEN=1`:
 /// drop the additive-only default-rules line (`--check`) or the Rust-only
-/// `userRules`/`quotaEstimate` provenance (JSON), then canonicalize.
+/// `userRules`, `quotaEstimate`, and `exclusionReason` fields (JSON), then canonicalize.
 fn to_golden_shape(args: &[&str], rout: &[u8]) -> Vec<u8> {
     if args.contains(&"--check") {
         let actual = std::str::from_utf8(rout).unwrap();
@@ -220,6 +220,7 @@ fn to_golden_shape(args: &[&str], rout: &[u8]) -> Vec<u8> {
     v.as_object_mut().unwrap().remove("jevChannel");
     for entry in v["ranking"].as_array_mut().unwrap() {
         entry.as_object_mut().unwrap().remove("quotaEstimate");
+        entry.as_object_mut().unwrap().remove("exclusionReason");
     }
     canon_output(&serde_json::to_vec(&v).unwrap())
 }
@@ -271,10 +272,8 @@ fn check_case(
         );
         return;
     }
-    // Additive-only allowance: the Rust router emits per-candidate
-    // `quotaEstimate` provenance (estimates, never ranking). Strip it from
-    // both sides, require everything else to match, then validate the new
-    // field's shape on the Rust side.
+    // Strip additive diagnostics, then compare with the Node snapshot and
+    // validate the Rust quota provenance.
     let strip = |bytes: &[u8]| -> Option<serde_json::Value> {
         let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         v.as_object_mut()?.remove("userRules");
@@ -282,6 +281,7 @@ fn check_case(
         let ranking = v.get_mut("ranking")?.as_array_mut()?;
         for entry in ranking.iter_mut() {
             entry.as_object_mut()?.remove("quotaEstimate");
+            entry.as_object_mut()?.remove("exclusionReason");
         }
         Some(v)
     };

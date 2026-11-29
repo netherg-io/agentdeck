@@ -74,12 +74,11 @@ Selection policy:
   remaining quota. A nonzero value keeps up to that percent after estimated task cost, shrinking to the window's
   remaining-time percent near reset; missing or expired reset data keeps the full reserve.
   All applicable windows must pass: Fable's separate window cannot bypass Claude's common weekly limit.
-  Antigravity's Gemini and third-party pools are matched by bucket keys, independently of the current active model.
+  Antigravity's Gemini and third-party pools are matched by bucket keys. Each window must cover its own estimated cost.
 - Before ranking, live T3 work across all projects reserves one focused task (size 1) per working agent,
-  using its model's cost and applicable pools. This includes main turns, delegated/native subagents and pending
-  queued/preparing/starting/waiting runs, including native children with no separate provider thread;
-  idle sessions and terminal work do not count. A queued next run is
-  counted separately from the current turn, and a delegated child is never counted twice for its run/turn.
+  using its model's cost and applicable pools. This includes main turns, delegated and native subagents, and runs
+  preparing, starting or waiting for a turn. An idle thread reserves for its first unheld queued run. Further queued
+  runs wait for that thread's current work to finish. A delegated child occupies one slot across its run and turn projections.
   Unknown models reserve the highest profiled burn against every applicable pool. Remaining work size is
   an estimate; this is not an atomic reservation for route choices that have not been dispatched yet.
   `the Rust `load` module` uses Node's built-in SQLite read-only API: the standalone hook has no MCP transport to list live
@@ -94,6 +93,8 @@ Selection policy:
 - Capability profiles describe strengths and gaps; local quota policy handles cost. Routine source searches,
   summaries and bounded implementation do not require a frontier specialist to qualify as adequate.
 - `reason`, `sourceAccount`, `quality`, `score`, `activeAgents`, `activeLoad` and per-candidate penalties explain the decision.
+  A null target includes a summary of the failed gates in `reason`. The full ranking identifies the failed gate for
+  each ineligible candidate in `exclusionReason`.
   `jevConfidence` is the lowest size, difficulty and selected-model confidence. Below 0.4, output includes a
   warning and the top two eligible candidates with their quality and penalties.
   Target validation requires an exact active favorite with quota and fit, either the winner or

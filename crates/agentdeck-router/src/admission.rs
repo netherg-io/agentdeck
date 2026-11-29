@@ -180,10 +180,10 @@ mod tests {
                 subagent_id TEXT PRIMARY KEY, provider_instance_id TEXT, payload_json TEXT, started_at TEXT,
                 origin TEXT, status TEXT, provider_thread_id TEXT, run_id TEXT, child_thread_id TEXT);
                 CREATE TABLE orchestration_v2_projection_provider_threads (
-                provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT);
+                provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT, thread_id TEXT);
                 CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, model TEXT, status TEXT);
                 CREATE TABLE orchestration_v2_projection_provider_turns (provider_thread_id TEXT, run_attempt_id TEXT, status TEXT);
-                CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT);
+                CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT, ordinal INTEGER);
                 CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);").unwrap();
             fx
         }
@@ -200,7 +200,7 @@ mod tests {
             )
             .unwrap();
             db.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, NULL, ?3, ?4, ?1)",
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?1, ?2, NULL, ?3, ?4, ?1, 1)",
                 params![id, provider, payload, status],
             )
             .unwrap();
@@ -287,7 +287,7 @@ mod tests {
         let (_, pending) = snapshot(&fx.0, &fx.0).unwrap();
         assert_eq!(pending.get("codex"), Some(&1));
         assert!(reserve(&fx.0, &fx.0, "codex", 1, "racing task").is_err());
-        fx.t3().execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES ('child', 'codex', NULL, '{}', 'queued', 'child')").unwrap();
+        fx.t3().execute_batch("INSERT INTO orchestration_v2_projection_runs VALUES ('child', 'codex', NULL, '{}', 'queued', 'child', 1)").unwrap();
         let (load, pending) = snapshot(&fx.0, &fx.0).unwrap();
         assert!(!pending.contains_key("codex"));
         assert_eq!(load.agents.len(), 1);
@@ -316,15 +316,15 @@ mod tests {
         let fx = Fixture::new();
         let db = fx.t3();
         db.execute_batch("INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('s', 'gpt-6.1-sol', 'ready');
-            INSERT INTO orchestration_v2_projection_provider_threads VALUES ('parent', 'codex', 's', 'active');
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES ('parent', 'codex', 's', 'active', 'root');
             INSERT INTO orchestration_v2_projection_provider_turns VALUES ('parent', NULL, 'running');
-            INSERT INTO orchestration_v2_projection_runs VALUES ('r', 'codex', 'parent', '{}', 'running', 'root');").unwrap();
+            INSERT INTO orchestration_v2_projection_runs VALUES ('r', 'codex', 'parent', '{}', 'running', 'root', 1);").unwrap();
         let (load, pending) = snapshot(&fx.0, &fx.0).unwrap();
         assert_eq!(load.agents.len(), 1);
         assert!(reason(&load, 0, "codex", 1).is_some());
         assert!(pending.is_empty());
         assert!(reserve(&fx.0, &fx.0, "codex", 1, "child").is_err());
-        db.execute_batch("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('child', 'codex', 's', 'active');
+        db.execute_batch("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('child', 'codex', 's', 'active', 'root');
             INSERT INTO orchestration_v2_projection_provider_turns VALUES ('child', NULL, 'running');
             INSERT INTO orchestration_v2_projection_subagents VALUES ('n', 'codex', '{\"model\":\"gpt-6-astra\"}', NULL, 'provider_native', 'running', 'child', 'r', NULL);").unwrap();
         let (load, _) = snapshot(&fx.0, &fx.0).unwrap();

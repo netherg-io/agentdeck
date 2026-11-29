@@ -343,8 +343,7 @@ fn decisions(dir: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Node-shaped records for `UPDATE_GOLDEN=1`: strip the Rust-only
-/// `quotaEstimate` provenance per ranking entry.
+/// Node-shaped records for `UPDATE_GOLDEN=1`: strip the Rust-only diagnostics.
 fn to_golden_records(records: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut out = records.to_vec();
     for rec in out.iter_mut() {
@@ -352,6 +351,7 @@ fn to_golden_records(records: &[serde_json::Value]) -> Vec<serde_json::Value> {
             for entry in ranking.iter_mut() {
                 if let Some(obj) = entry.as_object_mut() {
                     obj.remove("quotaEstimate");
+                    obj.remove("exclusionReason");
                 }
             }
         }
@@ -398,10 +398,7 @@ fn check_case_raw(name: &str, fx: &Fixture, harness: &str, stdin_text: &str) {
         "{name}: stdout differs"
     );
     // One fixture dir, one record per run: the golden record is the Node
-    // record and must match the Rust record, up to the additive-only
-    // `quotaEstimate` provenance per ranking entry (same allowance as
-    // route_golden.rs: strip it from both sides, require everything else
-    // to match, then validate the new field's shape on the Rust side).
+    // record and must match the Rust record after stripping additive diagnostics.
     let rust_records = decisions(&fx.dir);
     if golden_records != rust_records {
         let mut n = golden_records.clone();
@@ -412,12 +409,16 @@ fn check_case_raw(name: &str, fx: &Fixture, harness: &str, stdin_text: &str) {
                     for entry in ranking.iter_mut() {
                         if let Some(obj) = entry.as_object_mut() {
                             obj.remove("quotaEstimate");
+                            obj.remove("exclusionReason");
                         }
                     }
                 }
             }
         }
-        assert_eq!(n, r, "{name}: non-quotaEstimate decisions.jsonl differs");
+        assert_eq!(
+            n, r,
+            "{name}: decisions.jsonl differs beyond additive diagnostics"
+        );
         for rec in &rust_records {
             if let Some(ranking) = rec.get("ranking").and_then(|v| v.as_array()) {
                 for entry in ranking {
@@ -473,10 +474,10 @@ fn instance_capacity_blocks_launch_override_and_recommends_another_instance() {
         subagent_id TEXT, provider_instance_id TEXT, payload_json TEXT, started_at TEXT,
         origin TEXT, status TEXT, provider_thread_id TEXT, run_id TEXT, child_thread_id TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads (
-        provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT);
+        provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT, thread_id TEXT);
         CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, model TEXT, status TEXT);
         CREATE TABLE orchestration_v2_projection_provider_turns (provider_thread_id TEXT, run_attempt_id TEXT, status TEXT);
-        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT);
+        CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT, ordinal INTEGER);
         CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);");
     let input = |task: &str| {
         delegate_input(
@@ -535,7 +536,7 @@ fn instance_capacity_blocks_launch_override_and_recommends_another_instance() {
     // A held queued run (left behind by a failed task) never starts, so it frees the slot.
     sql(
         &t3,
-        "INSERT INTO orchestration_v2_projection_runs VALUES ('held', 'codex', NULL, '{\"modelSelection\":{\"model\":\"gpt-6-astra\"},\"queueHeld\":true}', 'queued', 'held')",
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('held', 'codex', NULL, '{\"modelSelection\":{\"model\":\"gpt-6-astra\"},\"queueHeld\":true}', 'queued', 'held', 1)",
     );
     assert_eq!(verdict(input("With held run"))["decision"], "allow");
     sql(
@@ -545,7 +546,7 @@ fn instance_capacity_blocks_launch_override_and_recommends_another_instance() {
     // An ordinary queued branch occupies the same instance slot, without a subagent.
     sql(
         &t3,
-        "INSERT INTO orchestration_v2_projection_runs VALUES ('branch', 'codex', NULL, '{\"modelSelection\":{\"model\":\"gpt-6-astra\"}}', 'queued', 'branch')",
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('branch', 'codex', NULL, '{\"modelSelection\":{\"model\":\"gpt-6-astra\"}}', 'queued', 'branch', 1)",
     );
     assert_eq!(verdict(input("With ordinary branch"))["decision"], "deny");
     std::fs::remove_file(&t3).unwrap();
@@ -1353,10 +1354,10 @@ fn agy_top_level_call_mcp_tool_envelope_uses_inner_args_for_checks_and_record() 
                     subagent_id TEXT, provider_instance_id TEXT, payload_json TEXT, started_at TEXT,
                     origin TEXT, status TEXT, provider_thread_id TEXT, run_id TEXT, child_thread_id TEXT);
                  CREATE TABLE orchestration_v2_projection_provider_threads (
-                    provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT);
+                    provider_thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT, status TEXT, thread_id TEXT);
                  CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, model TEXT, status TEXT);
                  CREATE TABLE orchestration_v2_projection_provider_turns (provider_thread_id TEXT, run_attempt_id TEXT, status TEXT);
-                 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT);
+                 CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, provider_instance_id TEXT, provider_thread_id TEXT, payload_json TEXT, status TEXT, thread_id TEXT, ordinal INTEGER);
                  CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT, run_id TEXT);",
             )
             .unwrap();

@@ -786,16 +786,16 @@ fn quota(
         return unknown_quota("no ai-usage account", !load.known, None);
     };
     let mut acc = acc.clone();
-    if acc.provider == "antigravity" {
-        crate::policy::cap_antigravity_short_windows(&mut acc.windows);
-    }
     // Capture raw live window health before synthesizing resets for elapsed periods
     // so only an actual fresh provider reading can clear a prior quota failure.
     let live_health = if acc.status.as_deref() == Some("ok")
         && acc.updated_at.is_finite()
         && acc.updated_at <= now
     {
-        let raw_windows = quota_windows(&acc.provider, model, &acc.windows);
+        let mut raw_windows = quota_windows(&acc.provider, model, &acc.windows);
+        if acc.provider == "antigravity" {
+            crate::policy::cap_antigravity_short_windows(&mut raw_windows);
+        }
         if !raw_windows.is_empty() && raw_windows.iter().all(|w| w.remaining_percent.is_finite()) {
             let min_remaining = raw_windows
                 .iter()
@@ -2288,6 +2288,9 @@ fn build_route_output(
         m.insert("paidCreditPenalty".into(), num(r.paid_credit_penalty));
         m.insert("cheapModelBonus".into(), num(r.cheap_model_bonus));
         m.insert("eligible".into(), Value::from(r.eligible));
+        if let Some((_, reason)) = c.exclusion_reason() {
+            m.insert("exclusionReason".into(), Value::from(reason));
+        }
         m.insert("score".into(), num(r.score));
         Value::Object(m)
     };
@@ -2327,16 +2330,25 @@ fn build_route_output(
     if let Some(w) = source_warning {
         out.insert("sourceWarning".into(), Value::from(w));
     }
-    out.insert(
-        "reason".into(),
-        Value::from(if best.is_none() && !current_cfg.instance_limits.is_empty() {
-            "no adequate model with enough quota and an available instance slot"
-        } else if best.is_none() {
-            "no adequate model with enough quota"
-        } else {
-            "highest estimated quality with enough quota, after shared-quota and paid-credit penalties and cheap-model bonus"
-        }),
-    );
+    let reason = if best.is_some() {
+        "highest estimated quality with enough quota, after shared-quota and paid-credit penalties and cheap-model bonus".into()
+    } else if ranking.is_empty() {
+        "no active favorite models".into()
+    } else {
+        let mut counts = std::collections::BTreeMap::new();
+        for (kind, _) in ranking
+            .iter()
+            .filter_map(|r| r.candidate.exclusion_reason())
+        {
+            *counts.entry(kind).or_insert(0) += 1;
+        }
+        let reasons = counts
+            .iter()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect::<Vec<_>>();
+        format!("no eligible model ({})", reasons.join(", "))
+    };
+    out.insert("reason".into(), Value::from(reason));
     out.insert(
         "size".into(),
         Value::from(format!("{size}: {}", SIZES[size as usize])),
@@ -4031,6 +4043,56 @@ mod gateway_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn route_batch_explains_null_target_by_candidate() {
+        let (dir, env) = setup_batch_env("blocked-candidates");
+        let path = env.router_json.as_ref().unwrap();
+        let mut cfg: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        cfg["userRules"] = serde_json::json!({"denyModels": ["gpt-6.1-sol"]});
+        std::fs::write(path, cfg.to_string()).unwrap();
+        let path = env.state_home.join("ai-usage/state.json");
+        let mut usage: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        usage["accounts"][1]["windows"][0]["remaining_percent"] = 0.into();
+        std::fs::write(&path, usage.to_string()).unwrap();
+
+        let (openrouter, srv) = dynamic_openrouter_server(1).await;
+        let results = route_batch_with_bases(
+            &env,
+            &[serde_json::json!({"tool": "Agent", "input": {
+                "subagent_type": "Explore", "prompt": "Trace the routing flow #1"
+            }})],
+            BatchOptions {
+                harness: Some("claude".into()),
+                source: Some("claudeAgent".into()),
+                budget: BATCH_BUDGET,
+            },
+            &JevBases {
+                openrouter,
+                vercel: VERCEL_BASE.into(),
+            },
+            Some("test-key"),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(srv.finish().await.len(), 1);
+        let result = &results[0];
+        assert!(result["target"].is_null(), "{result}");
+        assert_eq!(
+            result["reason"],
+            "no eligible model (1 blocked by policy or capacity, 1 with insufficient quota)"
+        );
+        let rows = result["ranking"].as_array().unwrap();
+        assert_eq!(rows[0]["exclusionReason"], "denied by user rule");
+        assert_eq!(
+            rows[1]["exclusionReason"],
+            "not enough current quota for this task size"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -6452,6 +6514,26 @@ mod live_quota_shape_tests {
     fn passed_reset_makes_the_window_usable_again() {
         let u = usage(NOW - 60.0);
         assert!(allowed(&u, "antigravity", "gemini-4-hydrogen-high")[1]);
+    }
+
+    #[test]
+    fn antigravity_sonnet_checks_each_window_against_its_own_cost() {
+        let mut u = usage(NOW + 2_480.0);
+        let week = u[0]
+            .windows
+            .iter_mut()
+            .find(|w| w.key == "3p-weekly")
+            .unwrap();
+        week.remaining_percent = 27.3;
+        assert!(allowed(&u, "antigravity", "claude-sonnet-5-5")[1]);
+
+        let week = u[0]
+            .windows
+            .iter_mut()
+            .find(|w| w.key == "3p-weekly")
+            .unwrap();
+        week.remaining_percent = 13.0;
+        assert!(!allowed(&u, "antigravity", "claude-sonnet-5-5")[1]);
     }
 
     #[test]
