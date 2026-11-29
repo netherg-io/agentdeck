@@ -14,6 +14,10 @@ pub mod style;
 
 pub use app::{Message, Page, State};
 
+// A fork can keep the single-instance test listener open until the child execs.
+#[cfg(test)]
+static FORK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Open the GUI, or raise the one already running. Without a display the
 /// backend returns an error (no panic).
 pub fn run() -> iced::Result {
