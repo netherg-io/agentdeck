@@ -925,6 +925,8 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
     // any failure leaves all legacy inputs intact for retry.
     save_json(target_path, &store)?;
 
+    // Best effort: `ThreadState` has no `checklist` field, so a leftover one is
+    // ignored on read and dropped by the thread's next state write.
     for tid in threads_to_strip {
         let _ = thread_state::strip_legacy_checklist(paths, &tid);
     }
@@ -1133,7 +1135,8 @@ pub fn add(
             && st != "backlog"
         {
             anyhow::bail!(
-                "backlog tasks cannot set checklist status {st:?}; pass in_checklist: true"
+                "backlog tasks cannot set checklist status {st:?}; set owner_thread \
+                 (MCP: in_checklist: true)"
             );
         }
         "backlog".to_string()
