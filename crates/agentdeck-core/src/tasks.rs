@@ -1288,7 +1288,8 @@ pub fn claim(
             }
         }
         t.owner_thread = Some(thread_id.to_string());
-        // Re-claiming without a status keeps running/review/blocked progress.
+        // Re-claiming without a status keeps running/review/blocked progress;
+        // a steal starts at `todo`: the old thread's progress is not ours.
         if status.is_some() || !already_mine {
             t.status = target_status.to_string();
         }
