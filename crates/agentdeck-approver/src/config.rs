@@ -297,6 +297,12 @@ mod tests {
     }
 
     #[test]
+    fn legacy_config_keeps_judge_enabled() {
+        let cfg: ApproverConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(cfg.judge_enabled);
+    }
+
+    #[test]
     fn default_config_is_valid() {
         let cfg = ApproverConfig::default();
         assert!(!cfg.enabled);

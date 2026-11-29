@@ -176,7 +176,7 @@ def poll_decision(base, token, rid, timeout):
     """Poll until a final decision dict or raise. Transient errors retry."""
     deadline = time.monotonic() + timeout + 60
     backoff = 1.0
-    while True:
+    while time.monotonic() < deadline:
         try:
             q = urllib.parse.urlencode({"id": rid, "wait": POLL_WAIT})
             resp = api_call("GET", base + "/api/request?" + q, token)
@@ -186,20 +186,14 @@ def poll_decision(base, token, rid, timeout):
             resp = None  # transient: fall through to retry
         except (OSError, ValueError):
             resp = None
-        if isinstance(resp, dict):
-            state = resp.get("state")
-            if state == "pending":
-                pass  # keep polling; no backoff needed, server long-polls
-            elif state in ("approved", "denied", "timeout"):
-                return resp
-            # unknown shape: treat as transient
-            resp = None
-        if resp is None:
-            if time.monotonic() >= deadline:
-                raise ConnectionError("api poll failed: deadline exceeded")
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 5.0)
-            continue
+        if isinstance(resp, dict) and resp.get("state") in ("approved", "denied", "timeout"):
+            return resp
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(backoff, remaining))
+        backoff = min(backoff * 2, 5.0)
+    raise ConnectionError("api poll failed: deadline exceeded")
 
 
 def post_result(base, token, rid, exit_code):

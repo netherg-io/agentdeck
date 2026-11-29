@@ -1258,10 +1258,7 @@ pub fn apply_all(
     changes: &[Change],
 ) -> anyhow::Result<()> {
     check_name(name)?;
-    let (file_changes, reg_changes): (Vec<Change>, Vec<Change>) =
-        changes.iter().cloned().partition(
-            |c| !matches!(c, Change::WriteFile { path, .. } if *path == paths.registry_file()),
-        );
+    let (file_changes, reg_changes) = split_registry_changes(paths, changes);
     if name == PLUGIN_AI_USAGE {
         let touches_unit = crate::service::unit_path().ok().is_some_and(|unit| {
             file_changes.iter().any(|c| match c {
@@ -1287,6 +1284,14 @@ pub fn apply_all(
     Ok(())
 }
 
+fn split_registry_changes(paths: &Paths, changes: &[Change]) -> (Vec<Change>, Vec<Change>) {
+    let registry_path = paths.registry_file();
+    changes
+        .iter()
+        .cloned()
+        .partition(|c| !matches!(c, Change::WriteFile { path, .. } if *path == registry_path))
+}
+
 /// Apply a confirmed CLI or GUI change, including the system relay for Approver.
 pub fn apply_authorized(
     paths: &Paths,
@@ -1298,11 +1303,13 @@ pub fn apply_authorized(
     if name != PLUGIN_APPROVER {
         return apply_all(paths, name, enable, changes);
     }
+    let (file_changes, _) = split_registry_changes(paths, changes);
     Registry::update_locked(paths, |reg| {
         let socket = enable
             .then(|| crate::settings::read_approver(reg).map(|cfg| cfg.resolved_socket_path()))
             .transpose()?;
         crate::approver_relay::reconcile(socket.as_deref(), home)?;
+        apply_changes(&file_changes)?;
         set_plugin_flag(reg, name, enable)
     })
 }

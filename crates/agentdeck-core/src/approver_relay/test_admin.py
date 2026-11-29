@@ -95,6 +95,15 @@ class RelaySettingsTest(unittest.TestCase):
         with self.assertRaisesRegex(ConnectionError, "unexpected user"):
             relay.broker_request(str(admin.SOCKET), os.getuid() + 1, {}, None, None)
 
+    def test_pending_reply_at_deadline_stops_polling(self):
+        with (patch.object(relay.time, "monotonic", side_effect=[0, 59, 61]),
+              patch.object(relay.time, "sleep") as sleep,
+              patch.object(relay, "api_call", return_value={"state": "pending"}) as call):
+            with self.assertRaisesRegex(ConnectionError, "deadline exceeded"):
+                relay.poll_decision("http://localhost", "test", "request", 1)
+            call.assert_called_once()
+            sleep.assert_not_called()
+
     def test_sudo_password_overrides_do_not_change_hosts(self):
         hosts_file = admin.CONFIG / "hosts.json"
         hosts = {
