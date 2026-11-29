@@ -1513,6 +1513,13 @@ fn poll_keeps_migration_error_and_stays_read_only() {
         polled.tasks_error.as_deref(),
         Some(agentdeck_gui::data::TASKS_MIGRATION_PENDING)
     );
+    {
+        let mut pending = app::State::for_tests(paths.clone(), polled.clone());
+        let _ = app::update(&mut pending, Message::SelectPage(Page::Coordinator));
+        let mut ui = iced_test::simulator(app::view(&pending));
+        ui.find("Legacy tasks are not migrated yet. Restart agentdeck to retry.")
+            .expect("pending marker renders localized");
+    }
     let mut startup = polled.clone();
     startup.tasks_error = Some("tasks: decode broken.json".into());
     let mut state = app::State::for_tests(paths.clone(), startup);

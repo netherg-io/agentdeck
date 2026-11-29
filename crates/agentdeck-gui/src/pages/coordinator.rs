@@ -838,6 +838,11 @@ pub fn view<'a>(data: &'a Data, ui: &'a UiState) -> Element<'a, Message> {
     let mut col = column![].spacing(look.gap.max(st::SPACE_S));
 
     if let Some(err) = data.tasks_error.as_deref() {
+        let err = if err == crate::data::TASKS_MIGRATION_PENDING {
+            fl!(loader(), "tasks-migration-pending")
+        } else {
+            err.to_string()
+        };
         col = col.push(st::card(st::caption(err).style(|t| {
             iced::widget::text::Style {
                 color: Some(st::colors(t).danger),

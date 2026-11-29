@@ -580,8 +580,8 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
         "state_read" => {
             let id = thread_arg(args)?;
             let t3 = agentdeck_core::t3::t3_root().ok();
-            let thread_tasks =
-                tasks::tasks_for_thread(paths, t3.as_deref(), &id).unwrap_or_default();
+            // An unreadable store must not look like an empty checklist.
+            let thread_tasks = tasks::tasks_for_thread(paths, t3.as_deref(), &id)?;
             let open_tasks = thread_tasks.iter().filter(|t| t.is_open()).count();
             let checklist_rows: Vec<Value> = thread_tasks
                 .iter()
@@ -753,39 +753,31 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             } else {
                 str_arg(args, "thread").map(str::to_string)
             };
-            let rows: Vec<Value> = store
-                .tasks
-                .iter()
-                .filter(|t| match scope {
-                    "backlog" => t.is_backlog(),
-                    "checklist" => t.owner_thread.as_deref() == thread_filter.as_deref(),
-                    "closed" => t.is_closed(),
-                    "all" => true,
-                    _ => false,
+            let rows: Vec<Value> = tasks::query(
+                &store.tasks,
+                scope,
+                thread_filter.as_deref(),
+                project_filter.as_deref(),
+                label,
+            )?
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "ref": t.code(),
+                    "project_id": t.project_id,
+                    "project": t.project_name,
+                    "title": t.title,
+                    "status": t.status,
+                    "owner_thread": t.owner_thread,
+                    "pr": t.pr,
+                    "labels": t.labels,
+                    "links": t.links,
+                    "note": t.note,
+                    "updated": t.updated,
                 })
-                .filter(|t| {
-                    project_filter
-                        .as_deref()
-                        .is_none_or(|pid| t.project_id == pid)
-                })
-                .filter(|t| label.is_none_or(|l| t.labels.iter().any(|x| x == l)))
-                .map(|t| {
-                    json!({
-                        "id": t.id,
-                        "ref": t.code(),
-                        "project_id": t.project_id,
-                        "project": t.project_name,
-                        "title": t.title,
-                        "status": t.status,
-                        "owner_thread": t.owner_thread,
-                        "pr": t.pr,
-                        "labels": t.labels,
-                        "links": t.links,
-                        "note": t.note,
-                        "updated": t.updated,
-                    })
-                })
-                .collect();
+            })
+            .collect();
             Ok(json!({ "scope": scope, "items": rows }))
         }
         "task_add" => {

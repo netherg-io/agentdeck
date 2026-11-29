@@ -344,6 +344,7 @@ coord-reports = История изменений
 tasks-all-projects = Все
 tasks-show-completed = Завершённые
 tasks-add = Новая задача
+tasks-migration-pending = Старые задачи ещё не перенесены. Перезапустите agentdeck, чтобы повторить перенос.
 tasks-attention = Требуют внимания
 tasks-backlog = Бэклог · { $count }
 tasks-closed = Закрыто · { $count }

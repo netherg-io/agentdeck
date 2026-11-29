@@ -219,6 +219,31 @@ pub fn parse_task_id(v: &Value) -> anyhow::Result<u64> {
     anyhow::bail!("invalid task id {v}: expected integer or T-<n>");
 }
 
+/// Tasks matching a `task_list` query. `scope`: backlog, checklist (tasks
+/// owned by `thread`), closed or all; `project_id` and `label` narrow it.
+pub fn query<'a>(
+    tasks: &'a [Task],
+    scope: &str,
+    thread: Option<&str>,
+    project_id: Option<&str>,
+    label: Option<&str>,
+) -> anyhow::Result<Vec<&'a Task>> {
+    if !matches!(scope, "backlog" | "checklist" | "closed" | "all") {
+        anyhow::bail!("unknown scope {scope:?}: use backlog, checklist, closed or all");
+    }
+    Ok(tasks
+        .iter()
+        .filter(|t| match scope {
+            "backlog" => t.is_backlog(),
+            "checklist" => t.owner_thread.as_deref() == thread,
+            "closed" => t.is_closed(),
+            _ => true,
+        })
+        .filter(|t| project_id.is_none_or(|pid| t.project_id == pid))
+        .filter(|t| label.is_none_or(|l| t.labels.iter().any(|x| x == l)))
+        .collect())
+}
+
 /// `ids` without repeats, first occurrence order kept.
 fn unique_ids(ids: &[u64]) -> Vec<u64> {
     let mut out = Vec::with_capacity(ids.len());
@@ -1475,7 +1500,9 @@ pub fn update(
         check_text(t)?;
     }
     if let Some(c) = &patch.close
-        && (c.pr.trim().is_empty() || c.sha.trim().len() < 7)
+        && (c.pr.trim().is_empty()
+            || c.sha.trim().len() < 7
+            || !c.sha.trim().bytes().all(|b| b.is_ascii_hexdigit()))
     {
         anyhow::bail!("closing needs the PR and the merged SHA (at least 7 hex chars)");
     }
@@ -2409,6 +2436,44 @@ mod tests {
             fs::metadata(&q).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn close_needs_hex_sha_and_query_rejects_unknown_scope() {
+        let (_dir, paths) = fx("hex-sha");
+        let (t, _) = add(
+            &paths,
+            None,
+            NewTask {
+                title: "Ship".into(),
+                project: Some("agentdeck".into()),
+                owner_thread: Some("t-1".into()),
+                ..NewTask::default()
+            },
+        )
+        .unwrap();
+        let close = |sha: &str| {
+            update(
+                &paths,
+                None,
+                t.id,
+                Actor::Owner,
+                TaskPatch {
+                    close: Some(ClosePatch {
+                        pr: "PR #1".into(),
+                        sha: sha.into(),
+                    }),
+                    ..TaskPatch::default()
+                },
+            )
+        };
+        assert!(close("zzzzzzz").is_err());
+        assert!(close("abc1234").is_ok());
+
+        let all = load(&paths, None).unwrap().tasks;
+        assert!(query(&all, "bogus", None, None, None).is_err());
+        assert_eq!(query(&all, "closed", None, None, None).unwrap().len(), 1);
+        assert!(query(&all, "backlog", None, None, None).unwrap().is_empty());
     }
 
     #[test]

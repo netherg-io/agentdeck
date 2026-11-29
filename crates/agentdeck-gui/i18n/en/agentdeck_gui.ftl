@@ -337,6 +337,7 @@ coord-reports = Change history
 tasks-all-projects = All
 tasks-show-completed = Completed
 tasks-add = Add task
+tasks-migration-pending = Legacy tasks are not migrated yet. Restart agentdeck to retry.
 tasks-attention = Needs attention
 tasks-backlog = Backlog · { $count }
 tasks-closed = Closed · { $count }
