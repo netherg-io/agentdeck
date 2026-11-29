@@ -1233,7 +1233,7 @@ pub fn plan_shell_link(
             target: exe.to_path_buf(),
         }]),
         Err(e) => Err(e.into()),
-        Ok(_) if std::fs::read_link(&link).is_ok_and(|t| t == exe) => Ok(vec![]),
+        Ok(_) if crate::plugins::link_is_ours(&link, exe) => Ok(vec![]),
         Ok(_) if replace => Ok(vec![
             Change::BackupRemove {
                 path: link.clone(),
@@ -1255,7 +1255,7 @@ pub fn plan_shell_link(
 /// file is left alone.
 pub fn plan_remove_shell_link(home: &Path, exe: &Path) -> Vec<Change> {
     let link = claude_t3_shell_link(home);
-    if std::fs::read_link(&link).is_ok_and(|t| t == exe) {
+    if crate::plugins::link_is_ours(&link, exe) {
         vec![Change::Remove { path: link }]
     } else {
         vec![]

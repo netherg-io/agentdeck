@@ -476,8 +476,12 @@ pub fn agent_process_link(home: &Path) -> PathBuf {
 }
 
 /// Ours when the link target is exactly the agentdeck binary.
-fn link_is_ours(link: &Path, exe: &Path) -> bool {
-    fs::read_link(link).is_ok_and(|t| t == exe)
+/// Ours when the link names `exe`, also through a symlinked dir (`~/.cargo/bin`).
+pub(crate) fn link_is_ours(link: &Path, exe: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|t| {
+        t == exe
+            || fs::canonicalize(link).is_ok_and(|a| fs::canonicalize(exe).is_ok_and(|b| a == b))
+    })
 }
 
 /// Plan `agent-process` enable: symlink plus instruction block. An existing
@@ -1087,7 +1091,19 @@ fn plan_disable_router(
         anyhow::bail!("router needs T3 present (no T3 root found)");
     }
     let mut changes = crate::router::plan_hooks_disable(home, paths, exe, &paths.state_dir)?;
-    changes.extend(crate::router::plan_remove_shell_link(home, exe));
+    let shell = crate::router::plan_remove_shell_link(home, exe);
+    // T3 providers launched through the link go back to the real Claude first.
+    if !shell.is_empty()
+        && let Ok(root) = crate::t3::t3_root()
+    {
+        changes.extend(crate::t3::plan_unpoint_binary(
+            &root,
+            &crate::router::claude_t3_shell_link(home),
+            &home.join(".local/bin/claude"),
+            &paths.state_dir,
+        )?);
+    }
+    changes.extend(shell);
     changes.extend(crate::router::plan_remove_router_files(paths));
     changes.extend(crate::router::plan_router_marker(
         files,
@@ -1932,6 +1948,21 @@ mod tests {
     }
 
     #[test]
+    fn link_through_symlinked_dir_is_ours() {
+        let home = std::env::temp_dir().join(format!("agentdeck-linkdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("real")).unwrap();
+        let exe = home.join("real/agentdeck");
+        fs::write(&exe, "").unwrap();
+        std::os::unix::fs::symlink(home.join("real"), home.join("cargo")).unwrap();
+        let link = home.join("claude-t3-shell");
+        std::os::unix::fs::symlink(home.join("cargo/agentdeck"), &link).unwrap();
+        assert!(link_is_ours(&link, &exe));
+        assert!(!link_is_ours(&link, &home.join("real/other")));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn router_shell_link_round_trip() {
         let _env = test_env_lock();
         let (_g, home, paths, files, exe) = setup("shelllink");
@@ -1967,11 +1998,34 @@ mod tests {
                 .iter()
                 .any(|l| l == "shell: installed")
         );
+        // T3 providers launched through the link must not break on disable.
+        let t3_settings = t3.join("userdata/settings.json");
+        fs::create_dir_all(t3_settings.parent().unwrap()).unwrap();
+        let shell = link.to_string_lossy().into_owned();
+        fs::write(
+            &t3_settings,
+            format!(
+                "{{\n    \"providerInstances\": {{\n        \"c2\": {{\"config\": {{\"binaryPath\": \"{shell}\"}}}},\n        \"c1\": {{\"config\": {{\"binaryPath\": \"claude\"}}}}\n    }}\n}}\n"
+            ),
+        )
+        .unwrap();
         // Disable removes our symlink (data kept); a foreign file is left alone.
         let changes = plan_disable(&paths, &home, &files, &exe, PLUGIN_ROUTER).unwrap();
         assert!(changes.iter().any(|c| matches!(c, Change::Remove { .. })));
         apply_all(&paths, PLUGIN_ROUTER, false, &changes).unwrap();
         assert!(!link.exists());
+        let after = fs::read_to_string(&t3_settings).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&after).unwrap();
+        let real = home.join(".local/bin/claude");
+        assert_eq!(
+            v["providerInstances"]["c2"]["config"]["binaryPath"],
+            real.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            v["providerInstances"]["c1"]["config"]["binaryPath"],
+            "claude"
+        );
+        assert!(after.starts_with("{\n    \""), "indent kept: {after}");
         fs::write(&link, "foreign again").unwrap();
         let other = _g.0.join("bin/other");
         let changes = plan_disable(&paths, &home, &files, &other, PLUGIN_ROUTER).unwrap();
