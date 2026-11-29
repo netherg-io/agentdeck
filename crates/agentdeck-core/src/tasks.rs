@@ -511,12 +511,17 @@ fn copy_dir_files(src: &Path, dst: &Path) -> anyhow::Result<()> {
     if !src.exists() {
         return Ok(());
     }
+    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_file() {
-            fs::copy(&path, dst.join(entry.file_name()))?;
+            let out = dst.join(entry.file_name());
+            fs::copy(&path, &out)?;
+            // fs::copy keeps the legacy mode; backups hold task text too.
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o600))?;
         }
     }
     Ok(())
@@ -757,6 +762,19 @@ fn migrate_locked(paths: &Paths, target_path: &Path, t3_root: Option<&Path>) -> 
                     if item_is_done {
                         if task.is_closed() && task.owner_thread.is_none() && !dead {
                             task.owner_thread = Some(tid.clone());
+                        } else if task.is_open() {
+                            // Closing needs PR+SHA or evidence; keep it open but record the claim.
+                            let ev = if item.note.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", item.note)
+                            };
+                            task.history.push(Decision {
+                                at: now.clone(),
+                                text: format!(
+                                    "Migrated: legacy checklist of thread {tid} marked this done{ev}"
+                                ),
+                            });
                         }
                     } else if task.is_open() && task.owner_thread.is_none() {
                         if !dead && !item_is_held {
@@ -1262,7 +1280,8 @@ pub fn claim(
 }
 
 /// Return one or more open tasks from a checklist back to the backlog.
-/// When `actor` is `Actor::Agent { thread_id: Some(tid) }`, tasks must belong to `tid`.
+/// When `actor` is `Actor::Agent { thread_id: Some(tid) }`,
+/// tasks must belong to `tid`.
 /// Returns `(returned_tasks, optional_report, (done, total))` where `(done, total)`
 /// is computed from the committed snapshot for the actor's thread (or `(0, 0)` for Owner).
 pub fn return_to_backlog(
@@ -1973,9 +1992,10 @@ mod tests {
         fs::write(
             bl_dir.join("agentdeck.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
-                "next_id": 2,
+                "next_id": 3,
                 "items": [
-                    { "id": 1, "title": "AD task 1", "status": "open", "created": "2026-11-01T00:00:00Z", "updated": "2026-11-01T00:00:00Z" }
+                    { "id": 1, "title": "AD task 1", "status": "open", "created": "2026-11-01T00:00:00Z", "updated": "2026-11-01T00:00:00Z" },
+                    { "id": 2, "title": "AD task 2", "status": "open", "created": "2026-11-01T00:00:00Z", "updated": "2026-11-01T00:00:00Z" }
                 ]
             }))
             .unwrap(),
@@ -1990,7 +2010,8 @@ mod tests {
                 "project": "blockfield",
                 "checklist": [
                     { "id": "u1", "title": "BF task 10", "status": "running", "links": ["backlog:blockfield#10"], "note": "in progress" },
-                    { "id": "u2", "title": "Deferred ad-hoc", "status": "held", "note": "later" }
+                    { "id": "u2", "title": "Deferred ad-hoc", "status": "held", "note": "later" },
+                    { "id": "u3", "title": "AD task 2", "status": "done", "links": ["backlog:agentdeck#2"], "note": "merged" }
                 ]
             }))
             .unwrap(),
@@ -2020,6 +2041,42 @@ mod tests {
             .unwrap();
         assert!(held.is_backlog());
         assert!(held.labels.contains(&"deferred".to_string()));
+
+        // A done checklist item cannot close an open backlog task, but leaves a trace.
+        let ad2 = store.tasks.iter().find(|t| t.title == "AD task 2").unwrap();
+        assert!(ad2.is_backlog());
+        assert!(
+            ad2.history
+                .iter()
+                .any(|d| d.text.contains("thread t-live marked this done: merged")),
+            "{:?}",
+            ad2.history
+        );
+
+        // Backups are owner-only regardless of the legacy file mode.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let backup = fs::read_dir(paths.backup_dir())
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("tasks-migration-")
+                })
+                .unwrap()
+                .path();
+            let f = backup.join("threads/t-live.json");
+            assert_eq!(
+                fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let d = backup.join("threads");
+            assert_eq!(
+                fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
 
         // Legacy checklist stripped from thread file.
         let raw_thread: Value =
