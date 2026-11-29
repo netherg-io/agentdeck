@@ -717,13 +717,22 @@ fn claude_hook_targets(home: &Path, paths: &Paths, exe: &Path) -> Vec<PathBuf> {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(".claude-"))
             .map(|e| e.path().join("settings.json"))
-            // Loose text match; remove_hook/insert_hook then compare commands
-            // with same_hook_command (canonical binary path).
+            // A profile whose hook is ours (same_hook_command: canonical binary
+            // path), never one that only runs another install's hook.
             .filter(|p| {
-                std::fs::read_to_string(p).is_ok_and(|t| {
-                    t.contains(" route hook --harness claude")
-                        || commands.iter().any(|c| t.contains(c.as_str()))
-                })
+                std::fs::read(p)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .is_some_and(|v| {
+                        v.pointer("/hooks/PreToolUse")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e.get("hooks").and_then(Value::as_array))
+                            .flatten()
+                            .filter_map(|h| h.get("command").and_then(Value::as_str))
+                            .any(|c| commands.iter().any(|ours| same_hook_command(c, ours)))
+                    })
             })
             .collect();
         dirs.sort();
@@ -1516,6 +1525,19 @@ mod tests {
             let text = std::fs::read_to_string(f).unwrap();
             assert!(!text.contains("route hook"), "{}: {text}", f.display());
         }
+        // A profile that only runs another install's hook is not a target.
+        let other = home.join(".claude-other/settings.json");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        let foreign = hook_command(&home.join("elsewhere/agentdeck"), "claude");
+        std::fs::write(
+            &other,
+            serde_json::json!({"hooks": {"PreToolUse": [
+                {"matcher": CLAUDE_MATCHER, "hooks": [{"type": "command", "command": foreign}]}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!claude_hook_targets(&home, &paths, &exe).contains(&other));
         assert!(
             plan_hooks_disable(&home, &paths, &exe, &paths.state_dir)
                 .unwrap()
