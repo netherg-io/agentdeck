@@ -43,9 +43,10 @@ fn coordinator_page_shows_unified_checklist_and_backlog_and_hides_empty_complete
         std::env::set_var("AGENTDECK_PROC_DIR", dir.join("proc"));
         std::env::set_var("XDG_STATE_HOME", dir.join("xdg"));
     }
+    // Tasks do not depend on the coordinator plugin.
     std::fs::write(
         dir.join("config/instances.toml"),
-        "version = 1\n\n[plugins]\ncoordinator = true\n",
+        "version = 1\n\n[plugins]\n",
     )
     .unwrap();
     agentdeck_gui::i18n::set_language("en");

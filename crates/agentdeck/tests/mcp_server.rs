@@ -458,17 +458,51 @@ fn coordinator_tools_refused_without_coordinator_plugin() {
     let replies = session_env(
         &dir,
         &env,
-        &[call(
-            1,
-            "owner_inbox_add",
-            json!({"title": "x", "reason": "y", "action": "z"}),
-        )],
+        &[
+            call(
+                1,
+                "owner_inbox_add",
+                json!({"title": "x", "reason": "y", "action": "z"}),
+            ),
+            call(2, "task_list", json!({"scope": "all"})),
+            call(3, "route_batch", json!({"launches": []})),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}}),
+        ],
     );
+    let names: Vec<&str> = replies[3]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"task_list") && names.contains(&"task_update"),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"owner_inbox_add") && !names.contains(&"route_batch"),
+        "{names:?}"
+    );
+    // The Checklist law is a coordinator rule.
+    let init = replies[4]["result"]["instructions"].as_str().unwrap();
+    assert!(!init.contains("Checklist law"), "{init}");
     assert_eq!(replies[0]["result"]["isError"], true);
     assert!(
         text(&replies[0]).contains("coordinator plugin is disabled"),
         "{}",
         text(&replies[0])
+    );
+    // Tasks (backlog + checklists) do not depend on the coordinator plugin.
+    assert!(
+        replies[1]["result"].get("isError").is_none(),
+        "{}",
+        text(&replies[1])
+    );
+    assert!(
+        text(&replies[2]).contains("router plugin is disabled"),
+        "{}",
+        text(&replies[2])
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2215,4 +2249,57 @@ fn bound_session_cannot_spoof_other_thread_in_task_writes() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quota_check_reports_availability_per_instance() {
+    let workspace = TempDir::new("quota-check");
+    let dir = &workspace.0;
+    let t3 = dir.join("t3");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::create_dir_all(t3.join("userdata")).unwrap();
+    std::fs::create_dir_all(t3.join("caches")).unwrap();
+    std::fs::write(
+        t3.join("userdata/settings.json"),
+        r#"{"providerInstances":{"spent":{"enabled":true},"full":{"enabled":true},"off":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config/instances.toml"),
+        "version = 1\n\n[plugins]\nmcp-server = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        t3.join("caches/spent.json"),
+        r#"{"status":"ready","usageLimits":{"windows":[{"id":"week","windowDurationMins":10080,"usedPercent":100.0,"resetsAt":"2099-11-21T06:00:00Z"}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        t3.join("caches/full.json"),
+        r#"{"status":"ready","usageLimits":{"windows":[{"id":"5h","windowDurationMins":300,"usedPercent":20.0}]}}"#,
+    )
+    .unwrap();
+    let t3_str = t3.to_string_lossy().into_owned();
+    let env = [("AGENTDECK_T3_DIR", t3_str.as_str())];
+    let replies = session_env(
+        dir,
+        &env,
+        &[call(
+            1,
+            "quota_check",
+            json!({"targets": [
+                {"instance": "spent", "model": "claude-opus-5-5"},
+                {"instance": "full", "model": "gpt-6.2-sol"},
+                {"instance": "off", "model": "gpt-6.2-sol"}
+            ]}),
+        )],
+    );
+    let out: Value = serde_json::from_str(&text(&replies[0])).unwrap();
+    let r = &out["results"];
+    assert_eq!(r[0]["available"], false, "{out}");
+    assert_eq!(r[0]["weekly_resets_at"], "2099-11-21T06:00:00Z", "{out}");
+    assert_eq!(r[1]["available"], true, "{out}");
+    assert_eq!(r[1]["five_hour_remaining_pct"], 80.0, "{out}");
+    assert_eq!(r[2]["available"], false, "{out}");
 }

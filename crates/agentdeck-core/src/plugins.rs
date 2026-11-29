@@ -29,6 +29,10 @@ pub const PLUGINS: [&str; 7] = [
     PLUGIN_APPROVER,
 ];
 
+/// Marker of the delegation rule used while the router is off.
+pub const QUOTA_MARKER: &str = "delegation-quota";
+pub const QUOTA_BLOCK: &str = "Before each `delegate_task`, call the agentdeck MCP tool `quota_check` with the target `providerInstanceId` and model. On `available: false`, pick another instance or model, or wait for the reset it reports.";
+
 /// agent-process instruction block. Every mention of the launcher lives here
 /// so disabling the plugin or uninstalling agentdeck leaves no stale rules;
 /// the general process-ownership policy stays hand-written.
@@ -286,6 +290,10 @@ pub fn plan_managed_blocks(
         ),
         (crate::router::ROUTER_MARKER, router.as_deref()),
         (
+            QUOTA_MARKER,
+            (router.is_none() && plugin_enabled(reg, PLUGIN_MCP_SERVER)).then_some(QUOTA_BLOCK),
+        ),
+        (
             PLUGIN_MCP_SERVER,
             plugin_enabled(reg, PLUGIN_MCP_SERVER).then_some(crate::manage::MCP_BLOCK),
         ),
@@ -321,6 +329,13 @@ pub fn plan_managed_blocks(
         }
     }
     Ok(changes)
+}
+
+/// Bring every agentdeck block in line with the registry after a plugin toggle
+/// (the router-off delegation rule depends on two plugins).
+pub fn sync_managed_blocks(paths: &Paths, home: &Path) -> anyhow::Result<()> {
+    let reg = Registry::load(paths)?;
+    apply_changes(&plan_managed_blocks(&reg, home, &paths.state_dir)?)
 }
 
 /// Skills shipped with plugins, written under the state dir and linked into

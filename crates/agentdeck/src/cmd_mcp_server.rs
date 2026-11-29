@@ -40,7 +40,7 @@ fn task_tools(project_name: &Value, task_id: &Value, thread: &Value) -> Vec<Valu
         }),
         json!({
             "name": "task_add",
-            "description": "Create a task (`T-<n>`). Defaults to the current thread's T3 project backlog; pass `project` for another T3 project, or `in_checklist: true` to place it directly in this thread's checklist. Checklist law: once a task is in your checklist, keep its status updated and close it with proof or return it (`task_return`) before completing. Pass `pr` (e.g. \"PR #70\") when linked to a pull request.",
+            "description": "Create a task (`T-<n>`). Defaults to the current thread's T3 project backlog; pass `project` for another T3 project, or `in_checklist: true` to place it directly in this thread's checklist. Pass `pr` (e.g. \"PR #70\") when linked to a pull request.",
             "inputSchema": {"type": "object", "required": ["title"], "properties": {
                 "title": {"type": "string"},
                 "project": project_name,
@@ -264,6 +264,27 @@ fn tools() -> Value {
             }}
         },
         {
+            "name": "quota_check",
+            "description": "Live 5-hour and weekly quota left on T3 provider instances, from T3 usage caches. Without the router, call it before `delegate_task` and skip targets with `available: false` (unhealthy, or under 1% left in a window); a missing cache reports unknown windows as available.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["targets"],
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["instance", "model"],
+                            "properties": {
+                                "instance": {"type": "string", "description": "T3 providerInstanceId"},
+                                "model": {"type": "string", "description": "Model slug; picks the per-model window where a provider has several"}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        {
             "name": "route_batch",
             "description": "Pre-route a wave of 2 or more delegate launches in batched judge requests and warm the 10-minute routing cache. Call before launching 2+ delegates in one turn with the exact tool names and input payloads you will launch, then launch with the same payloads (a changed payload misses the cache). Returns compact per-launch results (target, source, jevChannel, jevCache, confidence, briefHintIndex, warnings/confidenceWarning messages, validation, or truncated error) plus deduplicated top-level briefHints in input order; append briefHints[briefHintIndex] verbatim to the task when present. A null target has a summary in `reason`. Pass `verbose: true` for the full `agentdeck route` JSON, including `exclusionReason` for each ineligible candidate.",
             "inputSchema": {
@@ -341,12 +362,8 @@ fn project_arg(args: &Value) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
-const COORDINATOR_TOOLS: [&str; 13] = [
-    "task_list",
-    "task_add",
-    "task_claim",
-    "task_return",
-    "task_update",
+// Tasks (backlog + checklists) stay with mcp-server; only these need the coordinator plugin.
+const COORDINATOR_TOOLS: [&str; 8] = [
     "owner_inbox_add",
     "owner_inbox_resolve",
     "owner_inbox_list",
@@ -359,6 +376,10 @@ const COORDINATOR_TOOLS: [&str; 13] = [
 
 fn coordinator_enabled(paths: &Paths) -> bool {
     Registry::load(paths).is_ok_and(|r| plugins::plugin_enabled(&r, plugins::PLUGIN_COORDINATOR))
+}
+
+fn router_enabled(paths: &Paths) -> bool {
+    Registry::load(paths).is_ok_and(|r| plugins::plugin_enabled(&r, plugins::PLUGIN_ROUTER))
 }
 
 fn session_thread() -> Option<String> {
@@ -555,6 +576,37 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             agentdeck_core::shared::apply_instruction_resolution(&home, &plan)?;
             Ok(json!({ "diff": plan.diff, "changes": describe(&plan.changes) }))
         }
+        "quota_check" => {
+            let targets = args
+                .get("targets")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow::anyhow!("targets must be an array"))?;
+            let root = agentdeck_core::t3::t3_root()?;
+            let at = |t: Option<i64>| t.map(cmd_coordinator::format_utc_rfc3339);
+            let results: Vec<Value> = targets
+                .iter()
+                .map(|t| {
+                    let instance = t["instance"].as_str().unwrap_or("");
+                    let model = t["model"].as_str().unwrap_or("");
+                    let q = agentdeck_coordinator::pool::quota_from_t3_cache(&root, instance, model);
+                    let left = |p: Option<f64>| p.is_none_or(|p| p >= 1.0);
+                    json!({
+                        "instance": instance,
+                        "model": model,
+                        "available": q.healthy && left(q.five_hour_remaining_pct) && left(q.weekly_remaining_pct),
+                        "healthy": q.healthy,
+                        "five_hour_remaining_pct": q.five_hour_remaining_pct,
+                        "five_hour_resets_at": at(q.five_hour_resets_at),
+                        "weekly_remaining_pct": q.weekly_remaining_pct,
+                        "weekly_resets_at": at(q.weekly_resets_at),
+                    })
+                })
+                .collect();
+            Ok(json!({ "results": results }))
+        }
+        "route_batch" if !router_enabled(paths) => {
+            anyhow::bail!("the agentdeck router plugin is disabled")
+        }
         "route_batch" => {
             let launches = args
                 .get("launches")
@@ -713,12 +765,7 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
             }
             Ok(out)
         }
-        "task_list"
-        | "task_add"
-        | "task_claim"
-        | "task_return"
-        | "task_update"
-        | "owner_inbox_add"
+        "owner_inbox_add"
         | "owner_inbox_resolve"
         | "owner_inbox_list"
         | "assumption_add"
@@ -1185,7 +1232,7 @@ fn init_instructions(paths: &Paths) -> String {
         .as_deref()
         .and_then(|id| tasks::tasks_for_thread(paths, t3.as_deref(), id).ok())
         .unwrap_or_default();
-    thread_state::instructions(found.as_ref(), &thread_tasks)
+    thread_state::instructions(found.as_ref(), &thread_tasks, coordinator_enabled(paths))
 }
 
 async fn handle(paths: &Paths, msg: &Value) -> Option<Value> {
@@ -1200,13 +1247,18 @@ async fn handle(paths: &Paths, msg: &Value) -> Option<Value> {
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let on = coordinator_enabled(paths);
+            let coord = coordinator_enabled(paths);
+            let router = router_enabled(paths);
             let list: Vec<Value> = tools()
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|t| on || !COORDINATOR_TOOLS.contains(&t["name"].as_str().unwrap_or("")))
+                .filter(|t| {
+                    let name = t["name"].as_str().unwrap_or("");
+                    (coord || !COORDINATOR_TOOLS.contains(&name))
+                        && (router || name != "route_batch")
+                })
                 .collect();
             json!({ "tools": list })
         }

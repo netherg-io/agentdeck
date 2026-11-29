@@ -157,6 +157,7 @@ harness-install = Установить
 harness-run-title = Выполнить эту команду?
 harness-result = { $name }: { $what }
 
+nav-group-work = Работа
 nav-group-accounts = Аккаунты
 nav-group-system = Система
 processes-filter = Фильтр по имени или команде

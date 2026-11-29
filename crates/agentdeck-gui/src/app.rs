@@ -163,20 +163,10 @@ fn load_initial_data(paths: agentdeck_core::Paths) -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
-                let migrate_err = agentdeck_core::Registry::load(&paths)
-                    .ok()
-                    .filter(|r| {
-                        agentdeck_core::plugins::plugin_enabled(
-                            r,
-                            agentdeck_core::plugins::PLUGIN_COORDINATOR,
-                        )
-                    })
-                    .and_then(|_| {
-                        let root = agentdeck_core::t3::t3_root().ok();
-                        agentdeck_core::tasks::ensure_migrated(&paths, root.as_deref())
-                            .err()
-                            .map(|e| format!("tasks: {e:#}"))
-                    });
+                let root = agentdeck_core::t3::t3_root().ok();
+                let migrate_err = agentdeck_core::tasks::ensure_migrated(&paths, root.as_deref())
+                    .err()
+                    .map(|e| format!("tasks: {e:#}"));
                 let mut loaded = data::load(&paths);
                 if migrate_err.is_some()
                     && matches!(
@@ -1368,6 +1358,7 @@ fn apply_plugin(paths: &agentdeck_core::Paths, pending: &Pending) -> Result<Stri
     agentdeck_core::plugins::apply_all(paths, &pending.name, pending.enable, &planned)
         .map_err(|e| format!("{e:#}"))?;
     agentdeck_core::plugins::sync_plugin_skills(paths, &home).map_err(|e| format!("{e:#}"))?;
+    agentdeck_core::plugins::sync_managed_blocks(paths, &home).map_err(|e| format!("{e:#}"))?;
     Ok(if pending.enable {
         format!("enabled {}", pending.name)
     } else {
@@ -1495,6 +1486,10 @@ fn sidebar(state: &State) -> Element<'_, Message> {
     let col = column![
         container(st::heading(fl!(loader(), "app-title"))).padding([4, 10]),
         group(
+            fl!(loader(), "nav-group-work"),
+            &[(Page::Coordinator, st::Icon::CircleCheck)],
+        ),
+        group(
             fl!(loader(), "nav-group-accounts"),
             &[
                 (Page::Instances, st::Icon::Users),
@@ -1527,10 +1522,7 @@ fn sidebar(state: &State) -> Element<'_, Message> {
         module(
             fl!(loader(), "nav-group-coordinator"),
             agentdeck_core::plugins::PLUGIN_COORDINATOR,
-            &[
-                (Page::Coordinator, st::Icon::CircleCheck),
-                (Page::CoordinatorSettings, st::Icon::Wrench),
-            ],
+            &[(Page::CoordinatorSettings, st::Icon::Wrench)],
         ),
         module(
             fl!(loader(), "nav-group-approver"),

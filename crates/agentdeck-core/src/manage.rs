@@ -1397,6 +1397,32 @@ mod tests {
     }
 
     #[test]
+    fn quota_block_only_without_router() {
+        use crate::plugins::{PLUGIN_MCP_SERVER, PLUGIN_ROUTER, QUOTA_BLOCK, plan_managed_blocks};
+        use crate::registry::Registry;
+
+        let (dir, paths, home) = fx("quota-block");
+        let file = home.join("AGENTS.md");
+        fs::write(&file, "Owner rule\n").unwrap();
+        let mut reg = Registry::default();
+        reg.plugins.insert(PLUGIN_MCP_SERVER.into(), true);
+        apply_changes(&plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap()).unwrap();
+        let off = fs::read_to_string(&file).unwrap();
+        reg.plugins.insert(PLUGIN_ROUTER.into(), true);
+        apply_changes(&plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap()).unwrap();
+        let on = fs::read_to_string(&file).unwrap();
+        let again = plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap();
+        let _ = fs::remove_dir_all(dir);
+
+        assert!(off.contains(QUOTA_BLOCK), "{off}");
+        assert!(
+            !on.contains(QUOTA_BLOCK) && on.starts_with("Owner rule\n"),
+            "{on}"
+        );
+        assert!(again.is_empty(), "plan must converge");
+    }
+
+    #[test]
     fn instructions_edit_protects_managed_blocks() {
         let (dir, paths, home) = fx("instr");
         let block = format!(
