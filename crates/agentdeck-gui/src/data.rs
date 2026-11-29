@@ -151,11 +151,11 @@ fn quotas_for(
     }
 }
 
-/// Load everything the Instances page shows. Never fails: gaps become dashes.
 /// `tasks_error` while legacy tasks are not migrated; the GUI keeps the
 /// startup migration error over it.
 pub const TASKS_MIGRATION_PENDING: &str = "tasks: legacy tasks are not migrated yet";
 
+/// Load everything the Instances page shows. Never fails: gaps become dashes.
 pub fn load(paths: &Paths) -> Data {
     let registry = match Registry::load(paths) {
         Ok(registry) => registry,

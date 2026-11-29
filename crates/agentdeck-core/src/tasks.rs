@@ -1542,6 +1542,9 @@ pub fn update(
     {
         anyhow::bail!("T-{id} is already closed; reopen it first");
     }
+    if patch.reopen && !t.is_closed() {
+        anyhow::bail!("T-{id} is open; use task_return to move it to the backlog");
+    }
 
     if patch.status.is_some() {
         if t.is_closed() && !patch.reopen {
@@ -2355,6 +2358,21 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("belongs to thread t-owner"), "{err}");
+
+        // Reopen applies to closed tasks only.
+        let err = update(
+            &paths,
+            None,
+            t.id,
+            Actor::Owner,
+            TaskPatch {
+                reopen: true,
+                ..TaskPatch::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("is open"), "{err}");
 
         // Another thread may not reopen (and so unassign) the owner's task.
         let err = update(

@@ -76,7 +76,7 @@ fn task_tools(project_name: &Value, task_id: &Value, thread: &Value) -> Vec<Valu
         }),
         json!({
             "name": "task_update",
-            "description": "Update a task (`T-<n>`): replace metadata (`title`, `body`, `close_when`, `pr`, `project`, `labels`, `links`, `note`), append `history_note`, change checklist `status` (todo/running/review/blocked), or close with proof: `close` ({pr, sha}) after merge+green CI, `done` (evidence) for work without a PR, `reject` (reason) to close without a fix, or `reopen: true` (always returns to backlog). Owner-side tasks without a PR can also be closed directly by the owner in agentdeck GUI.",
+            "description": "Update a task (`T-<n>`): replace metadata (`title`, `body`, `close_when`, `pr`, `project`, `labels`, `links`, `note`), append `history_note`, change checklist `status` (todo/running/review/blocked), or close with proof: `close` ({pr, sha}) after merge+green CI, `done` (evidence) for work without a PR, `reject` (reason) to close without a fix, or `reopen: true` on a closed task (always returns to backlog). Owner-side tasks without a PR can also be closed directly by the owner in agentdeck GUI.",
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "id": task_id,
                 "title": {"type": "string"},
