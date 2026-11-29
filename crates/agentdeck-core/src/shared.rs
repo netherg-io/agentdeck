@@ -13,6 +13,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde_json::{Map, Value};
 
 use crate::changes::{Change, backup_dest, describe_diff, plan_write_file};
@@ -985,6 +986,7 @@ pub fn mcp_status(
 ) -> (Value, Vec<McpTargetStatus>) {
     let canonical = canonical_mcp_servers(home).unwrap_or_default();
     let redacted = crate::claude::redact_mcp_servers(&Value::Object(canonical.clone()));
+    let antigravity_entry = antigravity_mcp_entry(&canonical);
     let mut targets = Vec::new();
     for secondary in secondaries {
         let path = secondary.join(".claude.json");
@@ -1023,9 +1025,12 @@ pub fn mcp_status(
         detail: "standalone MCP sync unsupported".to_string(),
     });
     match crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home)) {
-        Ok(configs) => targets.extend(configs.into_iter().map(|(name, path)| McpTargetStatus {
-            name,
-            detail: antigravity_mcp_issue(&path).unwrap_or_else(|| "agentdeck registered".into()),
+        Ok(configs) => targets.extend(configs.into_iter().map(|(name, path)| {
+            McpTargetStatus {
+                name,
+                detail: antigravity_mcp_issue(&path, antigravity_entry.as_ref())
+                    .unwrap_or_else(|| "agentdeck registered".into()),
+            }
         })),
         Err(error) => targets.push(McpTargetStatus {
             name: "T3 Antigravity".into(),
@@ -1035,11 +1040,36 @@ pub fn mcp_status(
     (redacted, targets)
 }
 
-pub(crate) fn antigravity_mcp_issue(path: &Path) -> Option<String> {
-    match crate::agy::read_mcp_config(path) {
-        Ok((_, config)) if config["mcpServers"][crate::manage::SERVER_NAME].is_object() => None,
-        Ok(_) => Some("agentdeck MCP server missing".into()),
-        Err(error) => Some(error.to_string()),
+fn has_mcp_command(entry: &Value) -> bool {
+    entry
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
+pub(crate) fn antigravity_mcp_entry(canonical: &Map<String, Value>) -> Option<Value> {
+    let mut entry = canonical
+        .get(crate::manage::SERVER_NAME)
+        .filter(|e| e.get("type").is_none_or(|t| t == "stdio"))
+        .filter(|e| has_mcp_command(e))?
+        .as_object()?
+        .clone();
+    entry.shift_remove("type");
+    Some(Value::Object(entry))
+}
+
+pub(crate) fn antigravity_mcp_issue(path: &Path, expected: Option<&Value>) -> Option<String> {
+    let config = match crate::agy::read_mcp_config(path) {
+        Ok((_, config)) => config,
+        Err(error) => return Some(error.to_string()),
+    };
+    let entry = &config["mcpServers"][crate::manage::SERVER_NAME];
+    if !has_mcp_command(entry) {
+        Some("agentdeck MCP server missing".into())
+    } else if expected.is_some_and(|expected| entry != expected) {
+        Some("agentdeck MCP server differs".into())
+    } else {
+        None
     }
 }
 
@@ -1215,15 +1245,7 @@ pub fn plan_mcp_sync(
     let (codex_change, mut skipped) =
         plan_codex_mcp(&codex_config(home), &canonical, state_dir, prune)?;
     changes.extend(codex_change);
-    if let Some(mut entry) = canonical
-        .get(crate::manage::SERVER_NAME)
-        .filter(|e| e.get("type").is_none_or(|t| t == "stdio"))
-        .filter(|e| e.get("command").and_then(Value::as_str).is_some())
-        .and_then(Value::as_object)
-        .cloned()
-    {
-        entry.shift_remove("type");
-        let entry = Value::Object(entry);
+    if let Some(entry) = antigravity_mcp_entry(&canonical) {
         // A broken T3 settings file or profile config is skipped, never
         // blocking the Claude/Codex sync planned above.
         let configs = crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))
@@ -1231,7 +1253,7 @@ pub fn plan_mcp_sync(
                 skipped.push(format!("T3 Antigravity ({e:#})"));
                 Vec::new()
             });
-        for (_, path) in configs {
+        for (id, path) in configs {
             let (old, mut config) = match crate::agy::read_mcp_config(&path) {
                 Ok(read) => read,
                 Err(e) => {
@@ -1247,7 +1269,7 @@ pub fn plan_mcp_sync(
             changes.push(Change::WriteFile {
                 backup: old
                     .is_some()
-                    .then(|| backup_dest(state_dir, "mcp_config.json")),
+                    .then(|| backup_dest(state_dir, &format!("{id}-mcp_config.json"))),
                 path,
                 contents: (serde_json::to_string_pretty(&config)? + "\n").into_bytes(),
                 old,
@@ -1267,8 +1289,13 @@ fn plan_codex_mcp(
     state_dir: &Path,
     prune: bool,
 ) -> anyhow::Result<(Option<Change>, Vec<String>)> {
-    let old_bytes = fs::read(config)
-        .map_err(|_| anyhow::anyhow!("codex {} missing, not creating it", config.display()))?;
+    let old_bytes = match fs::read(config) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((None, Vec::new())),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read Codex {}", config.display()));
+        }
+    };
     let old_text = std::str::from_utf8(&old_bytes)
         .map_err(|_| anyhow::anyhow!("{} is not valid UTF-8", config.display()))?;
     let mut doc: toml_edit::DocumentMut = old_text
@@ -1414,6 +1441,39 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static N: AtomicU64 = AtomicU64::new(0);
+    const AGENTDECK_MCP: &str = r#"{"mcpServers":{"agentdeck":{"type":"stdio","command":"/bin/agentdeck","args":["mcp-server"]}}}"#;
+
+    struct McpEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: [(&'static str, Option<std::ffi::OsString>); 2],
+    }
+
+    impl Drop for McpEnv {
+        fn drop(&mut self) {
+            for (name, value) in &self.previous {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    fn pin_mcp_env(home: &Path) -> McpEnv {
+        let _lock = crate::plugins::test_env_lock();
+        let previous = [
+            ("AGENTDECK_T3_DIR", home.join(".t3")),
+            ("AGENTDECK_CODEX_CONFIG", home.join(".codex/config.toml")),
+        ]
+        .map(|(name, path)| {
+            let previous = std::env::var_os(name);
+            unsafe { std::env::set_var(name, path) };
+            (name, previous)
+        });
+        McpEnv { _lock, previous }
+    }
 
     struct Guard(PathBuf);
     impl Drop for Guard {
@@ -2102,15 +2162,9 @@ mod tests {
 
     #[test]
     fn mcp_sync_adds_updates_and_redacts() {
-        let _env = crate::plugins::test_env_lock();
         let fx = mcp_fixture();
-        unsafe {
-            std::env::set_var("AGENTDECK_CODEX_CONFIG", fx.home.join(".codex/config.toml"));
-        }
+        let _env = pin_mcp_env(&fx.home);
         let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
-        unsafe {
-            std::env::remove_var("AGENTDECK_CODEX_CONFIG");
-        }
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(changes.len(), 1);
         let text = match &changes[0] {
@@ -2158,13 +2212,9 @@ mod tests {
 
     #[test]
     fn mcp_sync_registers_agentdeck_in_t3_antigravity_profiles() {
-        let _env = crate::plugins::test_env_lock();
         let fx = mcp_fixture();
-        fs::write(
-            fx.home.join(".claude.json"),
-            r#"{"mcpServers":{"agentdeck":{"type":"stdio","command":"/bin/agentdeck","args":["mcp-server"]}}}"#,
-        )
-        .unwrap();
+        let _env = pin_mcp_env(&fx.home);
+        fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -2188,10 +2238,13 @@ mod tests {
         let last = config("antigravity_8");
         let uninitialized = config("antigravity_9");
         for (path, contents) in [
-            (&first, ""),
+            (
+                &first,
+                r#"{"mcpServers":{"agentdeck":{"command":"/bin/old","args":["mcp-server"]}}}"#,
+            ),
             (
                 &last,
-                r#"{"mcpServers":{"local":{"command":"local","env":{"TOKEN":"profile-secret"}}}}"#,
+                r#"{"mcpServers":{"agentdeck":{},"local":{"command":"local","env":{"TOKEN":"profile-secret"}}}}"#,
             ),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2205,6 +2258,16 @@ mod tests {
                 .filter_map(|item| item.path.filter(|p| p.ends_with("mcp_config.json")))
                 .collect::<BTreeSet<_>>()
         };
+        let status = |id| {
+            mcp_status(&fx.home, &fx.paths, &[])
+                .1
+                .into_iter()
+                .find(|target| target.name == id)
+                .unwrap()
+                .detail
+        };
+        assert_eq!(status("antigravity"), "agentdeck MCP server differs");
+        assert_eq!(status("antigravity_8"), "agentdeck MCP server missing");
         assert_eq!(
             drift(),
             BTreeSet::from([first.clone(), last.clone(), uninitialized.clone()])
@@ -2215,7 +2278,32 @@ mod tests {
                 .iter()
                 .all(|c| !describe_mcp_change(c).contains("profile-secret"))
         );
+        let backups = [("antigravity", &first), ("antigravity_8", &last)].map(|(id, config)| {
+            let backup = changes
+                .iter()
+                .find_map(|change| match change {
+                    Change::WriteFile {
+                        path,
+                        backup: Some(backup),
+                        ..
+                    } if path == config => Some(backup),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                backup
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&format!("{id}-mcp_config.json."))
+            );
+            (backup, fs::read(config).unwrap())
+        });
         apply_changes(&changes).unwrap();
+        for (backup, original) in backups {
+            assert_eq!(fs::read(backup).unwrap(), original);
+        }
         for path in [&first, &last, &uninitialized] {
             let json: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(
@@ -2230,23 +2318,55 @@ mod tests {
             }
         }
         assert!(drift().is_empty());
+        assert_eq!(status("antigravity"), "agentdeck registered");
         assert!(
             plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false)
                 .unwrap()
                 .0
                 .is_empty()
         );
+        let canonical = AGENTDECK_MCP.replace("mcp-server", "new-args");
+        fs::write(fx.home.join(".claude.json"), canonical).unwrap();
+        assert_eq!(status("antigravity"), "agentdeck MCP server differs");
+        assert_eq!(drift(), BTreeSet::from([first, last, uninitialized]));
+    }
+
+    #[test]
+    fn mcp_sync_skips_missing_codex_and_reports_invalid_config() {
+        let fx = mcp_fixture();
+        let _env = pin_mcp_env(&fx.home);
+        fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
+        let root = fx.home.join(".t3");
+        let settings = crate::t3::settings_file(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            settings,
+            r#"{"providerInstances":{"antigravity":{"driver":"antigravity"}}}"#,
+        )
+        .unwrap();
+        let codex = fx.home.join(".codex/config.toml");
+        fs::remove_file(&codex).unwrap();
+        let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert!(skipped.is_empty());
+        let profile = crate::t3::antigravity_profile_dir(&root, "antigravity").unwrap();
+        assert!(matches!(
+            changes.as_slice(),
+            [Change::WriteFile { path, .. }] if *path == profile.join("config/mcp_config.json")
+        ));
+        apply_changes(&changes).unwrap();
+        assert!(!codex.exists());
+
+        fs::write(&codex, "[broken").unwrap();
+        let error = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap_err();
+        assert!(error.to_string().contains("cannot parse"));
+        assert!(error.to_string().contains(codex.to_str().unwrap()));
     }
 
     #[test]
     fn broken_t3_antigravity_config_is_skipped_not_fatal() {
-        let _env = crate::plugins::test_env_lock();
         let fx = mcp_fixture();
-        fs::write(
-            fx.home.join(".claude.json"),
-            r#"{"mcpServers":{"agentdeck":{"type":"stdio","command":"/bin/agentdeck","args":["mcp-server"]}}}"#,
-        )
-        .unwrap();
+        let _env = pin_mcp_env(&fx.home);
+        fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -2278,23 +2398,30 @@ mod tests {
                 .join("config/mcp_config.json")
         };
         let (bad, good) = (cfg("antigravity"), cfg("antigravity_2"));
+        let malformed = r#"{"mcpServers":[]}"#;
         fs::create_dir_all(bad.parent().unwrap()).unwrap();
-        fs::write(&bad, "[1]").unwrap();
+        fs::write(&bad, malformed).unwrap();
         let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
         assert!(
-            skipped.iter().any(|s| s.contains("antigravity")),
+            skipped
+                .iter()
+                .any(|s| s.contains("mcpServers section must be objects")),
             "{skipped:?}"
         );
+        assert!(changes.iter().all(|change| matches!(
+            change,
+            Change::WriteFile { path, .. } if path.starts_with(&fx.home)
+        )));
         apply_changes(&changes).unwrap();
-        assert_eq!(fs::read_to_string(&bad).unwrap(), "[1]");
+        assert_eq!(fs::read_to_string(&bad).unwrap(), malformed);
         let json: Value = serde_json::from_slice(&fs::read(&good).unwrap()).unwrap();
         assert!(json["mcpServers"]["agentdeck"].is_object());
     }
 
     #[test]
     fn plugin_registration_preserves_legacy_antigravity_config_after_migration() {
-        let _env = crate::plugins::test_env_lock();
         let fx = fixture("antigravity-mcp-legacy");
+        let _env = pin_mcp_env(&fx.home);
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -2319,7 +2446,7 @@ mod tests {
             apply_changes(&changes).unwrap();
         };
         register(true);
-        assert!(antigravity_mcp_issue(&legacy).is_none());
+        assert!(antigravity_mcp_issue(&legacy, None).is_none());
         fs::rename(&legacy, &config).unwrap();
         register(false);
         assert_eq!(fs::read_to_string(config).unwrap(), original);
@@ -2327,8 +2454,8 @@ mod tests {
 
     #[test]
     fn mcp_status_lists_redacted_canonical_and_unsupported() {
-        let _env = crate::plugins::test_env_lock();
         let fx = mcp_fixture();
+        let _env = pin_mcp_env(&fx.home);
         let (redacted, targets) = mcp_status(&fx.home, &fx.paths, &[]);
         let text = serde_json::to_string(&redacted).unwrap();
         assert!(!text.contains("s3cr3t"), "{text}");

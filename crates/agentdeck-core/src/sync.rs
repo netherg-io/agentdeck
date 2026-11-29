@@ -228,17 +228,19 @@ pub fn gather(paths: &Paths, home: &Path, t3_root: Option<&Path>) -> anyhow::Res
             crate::Harness::Opencode | crate::Harness::Agy => {}
         }
     }
-    if let Some(root) = t3_root
-        && (crate::plugins::plugin_enabled(&reg, crate::plugins::PLUGIN_MCP_SERVER)
-            || shared::canonical_mcp_servers(home)
-                .is_ok_and(|servers| servers.contains_key(crate::manage::SERVER_NAME)))
-        && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
-    {
-        for (id, path) in configs {
-            if let Some(detail) = shared::antigravity_mcp_issue(&path) {
-                let mut item = SyncItem::new(&id, "agy", ItemKind::Decision, detail);
-                item.path = Some(path);
-                out.push(item);
+    if let Some(root) = t3_root {
+        let canonical = shared::canonical_mcp_servers(home).unwrap_or_default();
+        if (crate::plugins::plugin_enabled(&reg, crate::plugins::PLUGIN_MCP_SERVER)
+            || canonical.contains_key(crate::manage::SERVER_NAME))
+            && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
+        {
+            let expected = shared::antigravity_mcp_entry(&canonical);
+            for (id, path) in configs {
+                if let Some(detail) = shared::antigravity_mcp_issue(&path, expected.as_ref()) {
+                    let mut item = SyncItem::new(&id, "agy", ItemKind::Decision, detail);
+                    item.path = Some(path);
+                    out.push(item);
+                }
             }
         }
     }
