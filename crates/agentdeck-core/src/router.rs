@@ -512,8 +512,6 @@ fn insert_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
     true
 }
 
-/// Remove our hook entry (exact command match, so standalone-copy hooks are
-/// left alone); returns true when changed.
 /// Same hook command, also when one side names the binary through a symlinked
 /// directory (`~/.cargo/bin` -> real toolchain dir).
 fn same_hook_command(a: &str, b: &str) -> bool {
@@ -526,6 +524,8 @@ fn same_hook_command(a: &str, b: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Remove our hook entry (same command per `same_hook_command`, so
+/// standalone-copy hooks are left alone); returns true when changed.
 fn remove_hook(arr: &mut Vec<Value>, matcher: &str, command: &str) -> bool {
     let Some(pos) = arr
         .iter()
