@@ -201,6 +201,9 @@ mod tests {
 
     #[test]
     fn second_launch_hands_its_token_and_a_stale_socket_is_reclaimed() {
+        let _fork = crate::FORK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("agentdeck-single-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gui.sock");

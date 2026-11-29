@@ -1071,13 +1071,18 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let mut session = login::start(&LoginTarget {
-            home: dir.clone(),
-            harness: Harness::Claude,
-            binary: Some(script.to_string_lossy().into_owned()),
-            device_auth: false,
-        })
-        .expect("spawn fake login");
+        let mut session = {
+            let _fork = crate::FORK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            login::start(&LoginTarget {
+                home: dir.clone(),
+                harness: Harness::Claude,
+                binary: Some(script.to_string_lossy().into_owned()),
+                device_auth: false,
+            })
+            .expect("spawn fake login")
+        };
         let mut panel = LoginState::default(); // no session here; events fold the same way
         let mut saw_url = false;
         let mut saw_prompt = false;
