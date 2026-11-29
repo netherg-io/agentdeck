@@ -349,6 +349,50 @@ fn write_settings_verified(
     Ok(())
 }
 
+/// Plan pointing every T3 provider whose `config.binaryPath` is `from` at `to`
+/// (the router's Claude shell link goes away on disable).
+pub fn plan_unpoint_binary(
+    t3_root: &Path,
+    from: &Path,
+    to: &Path,
+    state_dir: &Path,
+) -> anyhow::Result<Vec<crate::Change>> {
+    let path = settings_file(t3_root);
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+    };
+    let mut value = parse_settings_strict(&raw)?;
+    let from = from.to_string_lossy();
+    let mut changed = false;
+    if let Some(pi) = value
+        .get_mut("providerInstances")
+        .and_then(Value::as_object_mut)
+    {
+        for inst in pi.values_mut() {
+            if let Some(bp) = inst.pointer_mut("/config/binaryPath")
+                && bp.as_str() == Some(&from)
+            {
+                *bp = Value::String(to.to_string_lossy().into_owned());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Ok(Vec::new());
+    }
+    let indent = detect_indent(&String::from_utf8_lossy(&raw));
+    let mut text = apply_indent(&serde_json::to_string_pretty(&value)?, &indent);
+    text.push('\n');
+    Ok(vec![crate::Change::WriteFile {
+        path,
+        contents: text.into_bytes(),
+        old: Some(raw),
+        backup: Some(crate::changes::backup_dest(state_dir, "t3-settings.json")),
+    }])
+}
+
 fn parse_settings_strict(raw: &[u8]) -> anyhow::Result<Value> {
     // Strict parse: any decode problem aborts (T3 itself discards the whole
     // file to defaults on error, so agentdeck must never write then).
