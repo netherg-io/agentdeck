@@ -1545,6 +1545,34 @@ fn indent_json_block(pretty: &str, indent: &str) -> String {
         .join("\n")
 }
 
+/// Replace the top-level `"mcp"` object in OpenCode JSONC text without touching
+/// comments outside `"mcp"`. Fails if `"mcp"` itself contains comments or if
+/// the resulting text fails JSONC re-parse.
+pub(crate) fn replace_opencode_mcp_block(
+    path: &Path,
+    text: &str,
+    clean: &str,
+    mcp: &Map<String, Value>,
+) -> anyhow::Result<Option<String>> {
+    let Some((open, close, indent)) = top_level_object_span(clean, "mcp") else {
+        return Ok(None);
+    };
+    if text[open..=close] != clean[open..=close] {
+        anyhow::bail!(
+            "{} mcp section contains comments; edit by hand",
+            path.display()
+        );
+    }
+    let block = indent_json_block(
+        &serde_json::to_string_pretty(&Value::Object(mcp.clone()))?,
+        &indent,
+    );
+    let new_text = format!("{}{}{}", &text[..open], block, &text[close + 1..]);
+    serde_json::from_str::<Value>(&crate::manage::blank_comments(&new_text))
+        .with_context(|| format!("refusing to write invalid JSONC to {}", path.display()))?;
+    Ok(Some(new_text))
+}
+
 fn plan_opencode_mcp(
     path: &Path,
     canonical: &Map<String, Value>,
@@ -1594,15 +1622,8 @@ fn plan_opencode_mcp(
     if !changed {
         return Ok((None, skipped));
     }
-    let new_text = if let Some((open, close, indent)) = top_level_object_span(&clean, "mcp") {
-        if text[open..=close] != clean[open..=close] {
-            anyhow::bail!(
-                "{} mcp section contains comments; edit by hand",
-                path.display()
-            );
-        }
-        let block = indent_json_block(&serde_json::to_string_pretty(&Value::Object(mcp))?, &indent);
-        format!("{}{}{}", &text[..open], block, &text[close + 1..])
+    let new_text = if let Some(replaced) = replace_opencode_mcp_block(path, &text, &clean, &mcp)? {
+        replaced
     } else if text == clean {
         doc.as_object_mut()
             .unwrap()
@@ -2020,18 +2041,30 @@ fn server_table<'d>(
 }
 
 /// Describe a Codex config change with `env` and `http_headers` values
-/// redacted (keys stay).
+/// redacted (both sub-table and inline table forms; keys stay).
 pub fn describe_codex_change(path: &Path, old: Option<&[u8]>, new: &[u8]) -> String {
     let mask = |bytes: &[u8]| -> String {
         let text = String::from_utf8_lossy(bytes);
         let mut out = Vec::new();
+        let mut in_server_table = false;
         let mut in_secret_table = false;
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_secret_table = trimmed.starts_with("[mcp_servers.")
-                    && (trimmed.ends_with(".env]") || trimmed.ends_with(".http_headers]"));
+            if let Some(rest) = trimmed.strip_prefix('[')
+                && let Some(header) = rest.split(']').next().map(str::trim)
+            {
+                in_server_table = header.starts_with("mcp_servers.");
+                in_secret_table = in_server_table
+                    && (header.ends_with(".env") || header.ends_with(".http_headers"));
                 out.push(line.to_string());
+                continue;
+            }
+            if in_server_table
+                && let Some((key, _)) = trimmed.split_once('=')
+                && matches!(key.trim(), "env" | "http_headers")
+            {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                out.push(format!("{indent}{} = \"<redacted>\"", key.trim()));
                 continue;
             }
             if in_secret_table && let Some((key, _)) = trimmed.split_once('=') {
@@ -3327,5 +3360,87 @@ mod tests {
             after["mcpServers"]["agentdeck"]["command"], "/bin/custom",
             "additive sync must never overwrite differing server"
         );
+    }
+
+    #[test]
+    fn mcp_sync_tightens_modes_redacts_inline_codex_and_keeps_opencode_unregister() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = fixture("mcp-hardening");
+        let _env = pin_mcp_env();
+        let exe = Path::new("/bin/agentdeck");
+        fs::write(
+            fx.home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "shared": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:8080/mcp",
+                        "headers": {"Authorization": "Bearer new-secret"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Codex with inline http_headers + env secrets and 0644 mode.
+        let codex = fx.home.join(".codex/config.toml");
+        fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        fs::write(
+            &codex,
+            "[mcp_servers.shared]\nurl = \"http://127.0.0.1:8080/mcp\"\n\
+             http_headers = { \"Authorization\" = \"Bearer old-inline-hdr\" }\n\
+             env = { \"TOKEN\" = \"old-inline-env\" }\n",
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // OpenCode JSONC with comments and 0644 mode.
+        let oc = fx.home.join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(oc.parent().unwrap()).unwrap();
+        fs::write(&oc, "{\n  // keep comment\n  \"mcp\": {}\n}\n").unwrap();
+        fs::set_permissions(&oc, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Standalone Antigravity with 0644 mode.
+        let agy = agy_mcp_config(&fx.home);
+        fs::create_dir_all(agy.parent().unwrap()).unwrap();
+        fs::write(&agy, "{}\n").unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 1. Register agentdeck MCP plugin in all harnesses (inserts one-line JSONC snippet).
+        let (reg_changes, notes) =
+            crate::manage::plan_register(&fx.paths, &fx.home, exe, true).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        apply_changes(&reg_changes).unwrap();
+
+        // 2. Sync canonical MCP (rewrites OpenCode `mcp` block to multi-line and updates Codex).
+        let (sync_changes, skipped) =
+            plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        for c in &sync_changes {
+            let desc = describe_mcp_change(c);
+            for secret in ["old-inline-hdr", "old-inline-env", "new-secret"] {
+                assert!(!desc.contains(secret), "secret leaked in {desc}");
+            }
+        }
+        apply_changes(&sync_changes).unwrap();
+
+        // All synced MCP target files must be tightened to 0600.
+        for path in [&codex, &oc, &agy] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 for {}", path.display());
+        }
+
+        // 3. Unregister agentdeck plugin after sync must still succeed on JSONC.
+        let (unreg_changes, notes) =
+            crate::manage::plan_register(&fx.paths, &fx.home, exe, false).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        apply_changes(&unreg_changes).unwrap();
+        let oc_raw = fs::read_to_string(&oc).unwrap();
+        assert!(oc_raw.contains("// keep comment"), "{oc_raw}");
+        let oc_doc: Value = serde_json::from_str(&crate::manage::blank_comments(&oc_raw)).unwrap();
+        assert!(oc_doc["mcp"].get(crate::manage::SERVER_NAME).is_none());
+        assert_eq!(oc_doc["mcp"]["shared"]["url"], "http://127.0.0.1:8080/mcp");
     }
 }

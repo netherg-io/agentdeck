@@ -130,12 +130,22 @@ impl Change {
                     fs::copy(path, dest)?;
                     fs::set_permissions(dest, fs::Permissions::from_mode(0o600))?;
                 }
-                // .claude.json (account state) is always 0600; other existing
-                // real files keep their mode; new files and symlink
-                // replacements get 0600.
+                // Account state and secret-bearing MCP configs are always 0600;
+                // other existing real files keep their mode; new files and
+                // symlink replacements get 0600.
                 let keep_mode = path
                     .file_name()
-                    .is_none_or(|n| n != ".claude.json")
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| {
+                        !matches!(
+                            n,
+                            ".claude.json"
+                                | "mcp_config.json"
+                                | "opencode.json"
+                                | "opencode.jsonc"
+                                | "config.toml"
+                        )
+                    })
                     .then(|| fs::symlink_metadata(path).ok())
                     .flatten()
                     .filter(|m| !m.file_type().is_symlink())
