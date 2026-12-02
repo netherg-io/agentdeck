@@ -206,7 +206,9 @@ fn claude_group(inst: &agentdeck_core::Instance, ctx: &Ctx) -> Group {
                         ],
                         ..Item::default()
                     }),
-                    claude::Drift::McpServers { primary, secondary } => {
+                    claude::Drift::McpServers {
+                        primary, secondary, ..
+                    } => {
                         let mut actions = vec![Action {
                             kind: Kind::Apply,
                             key: "mcp".into(),
@@ -374,6 +376,24 @@ pub fn snapshot(ctx: &Ctx) -> Snapshot {
             groups.push(codex_group(inst, ctx, &main));
         }
     }
+    let mcp_decisions: Vec<Item> = sync::mcp_items(&ctx.home, ctx.t3_root.as_deref())
+        .into_iter()
+        .filter(|item| item.kind == sync::ItemKind::Decision)
+        .map(|item| Item {
+            key: format!("mcp:{}", item.instance),
+            text: format!("{}: {}", item.instance, item.detail),
+            actions: vec![apply_button()],
+            ..Item::default()
+        })
+        .collect();
+    if !mcp_decisions.is_empty() {
+        groups.push(Group {
+            id: sync::MCP_GROUP_ID.into(),
+            title: None,
+            harness: "mcp".into(),
+            items: mcp_decisions,
+        });
+    }
     Snapshot {
         groups,
         error: None,
@@ -525,6 +545,27 @@ pub fn preview(ctx: &Ctx, group: &str, key: &str, kind: Kind) -> Result<Pending,
                 instruction: None,
             })
         }
+        ("mcp", Kind::Apply, _) => {
+            let (changes, skipped) = shared::plan_mcp_sync_with_t3(
+                &ctx.home,
+                &ctx.paths.state_dir,
+                &[],
+                ctx.t3_root.as_deref(),
+                false,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let mut preview: Vec<String> =
+                skipped.into_iter().map(|s| format!("skip {s}")).collect();
+            preview.extend(changes.iter().map(shared::describe_mcp_change));
+            Ok(Pending {
+                group: group.into(),
+                key: key.into(),
+                kind,
+                preview,
+                confirm_path: None,
+                instruction: None,
+            })
+        }
         ("t3", Kind::Import, _) => {
             let root = ctx
                 .t3_root
@@ -648,6 +689,17 @@ pub fn apply(ctx: &Ctx, pending: &Pending) -> String {
                             agentdeck_core::apply_changes(&changes)?;
                             Ok(format!("synced {}", pending.group))
                         }
+                    }
+                    "mcp" => {
+                        let (changes, _) = shared::plan_mcp_sync_with_t3(
+                            &ctx.home,
+                            &ctx.paths.state_dir,
+                            &[],
+                            ctx.t3_root.as_deref(),
+                            false,
+                        )?;
+                        agentdeck_core::apply_changes(&changes)?;
+                        Ok(format!("synced MCP ({} file(s))", changes.len()))
                     }
                     "t3" => {
                         let root = ctx
@@ -979,6 +1031,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
         let title = group.title.clone().unwrap_or_else(|| {
             if group.harness == "instructions" {
                 fl!(loader(), "shared-instr")
+            } else if group.harness == "mcp" {
+                fl!(loader(), "shared-mcp")
             } else {
                 fl!(loader(), "drift-group-t3")
             }

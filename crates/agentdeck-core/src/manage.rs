@@ -977,7 +977,7 @@ fn file_label(path: &Path) -> String {
 
 /// JSONC with comments blanked to spaces (same byte offsets), so it parses
 /// as JSON and positions found in it apply to the original text.
-fn blank_comments(text: &str) -> String {
+pub(crate) fn blank_comments(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let (mut i, mut in_str) = (0, false);
@@ -1086,7 +1086,20 @@ fn plan_jsonc(path: &Path, old: &[u8], exe: &Path, on: bool) -> anyhow::Result<V
         match snippet {
             Some(s) => text.replacen(&s, "", 1),
             None if present => {
-                anyhow::bail!("`{SERVER_NAME}` was edited by hand; remove it by hand")
+                let expected =
+                    json!({ "type": "local", "command": [exe, "mcp-server"], "enabled": true });
+                if v.pointer(&format!("/mcp/{SERVER_NAME}")) != Some(&expected) {
+                    anyhow::bail!("`{SERVER_NAME}` was edited by hand; remove it by hand");
+                }
+                let mut mcp = v
+                    .get("mcp")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                mcp.shift_remove(SERVER_NAME);
+                crate::shared::replace_opencode_mcp_block(path, text, &clean, &mcp)?.ok_or_else(
+                    || anyhow::anyhow!("`{SERVER_NAME}` was edited by hand; remove it by hand"),
+                )?
             }
             None => return Ok(Vec::new()),
         }

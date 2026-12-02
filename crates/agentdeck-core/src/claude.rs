@@ -38,9 +38,12 @@ pub enum Drift {
         secondary: Option<Value>,
     },
     /// Values are stored redacted (`env`/`headers` entries hidden).
+    /// `additive` is true when every server on the secondary already matches
+    /// primary (unredacted), so syncing only adds new servers.
     McpServers {
         primary: Option<Value>,
         secondary: Option<Value>,
+        additive: bool,
     },
     /// The primary `$HOME/.claude.json` is missing, so `mcpServers` drift
     /// cannot be evaluated (a sync error; a check problem, never a skip).
@@ -76,7 +79,9 @@ impl Drift {
                 opt_json(secondary),
                 opt_json(primary)
             ),
-            Drift::McpServers { primary, secondary } => format!(
+            Drift::McpServers {
+                primary, secondary, ..
+            } => format!(
                 "{}\n{}",
                 "mcpServers differs:",
                 diff_mcp_servers(
@@ -203,9 +208,17 @@ pub fn check(primary: &Path, home: &Path, primary_json: &Path) -> anyhow::Result
         let p = pri_file.get("mcpServers").cloned();
         let s = sec_file.get("mcpServers").cloned();
         if p != s {
+            let additive = match (&p, &s) {
+                (Some(Value::Object(_)), None) => true,
+                (Some(Value::Object(pm)), Some(Value::Object(sm))) => {
+                    sm.iter().all(|(k, v)| pm.get(k) == Some(v))
+                }
+                _ => false,
+            };
             out.push(Drift::McpServers {
                 primary: p.map(|v| redact_mcp_servers(&v)),
                 secondary: s.map(|v| redact_mcp_servers(&v)),
+                additive,
             });
         }
     }
