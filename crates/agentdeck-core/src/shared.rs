@@ -1485,7 +1485,10 @@ fn top_level_object_span(clean: &str, key: &str) -> Option<(usize, usize, String
                 while i < b.len() && b[i] != b'"' {
                     i += if b[i] == b'\\' { 2 } else { 1 };
                 }
-                if depth == 1 && &clean[start + 1..i.min(b.len())] == key {
+                if depth == 1
+                    && i < b.len()
+                    && serde_json::from_str::<String>(&clean[start..=i]).is_ok_and(|k| k == key)
+                {
                     let rest = &clean[i + 1..];
                     let after = rest.trim_start();
                     if let Some(val) = after.strip_prefix(':') {
@@ -2040,6 +2043,30 @@ fn server_table<'d>(
         .ok_or_else(|| anyhow::anyhow!("{} mcp_servers.{name} is not a table", config.display()))
 }
 
+fn toml_table_header(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let (mut i, mut quote) = (1, 0u8);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if quote == b'"' => i += 2,
+            b'"' | b'\'' if quote == 0 => {
+                quote = bytes[i];
+                i += 1;
+            }
+            c if c == quote => {
+                quote = 0;
+                i += 1;
+            }
+            b']' if quote == 0 => return Some(trimmed[1..i].trim()),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Describe a Codex config change with `env` and `http_headers` values
 /// redacted (both sub-table and inline table forms; keys stay).
 pub fn describe_codex_change(path: &Path, old: Option<&[u8]>, new: &[u8]) -> String {
@@ -2050,9 +2077,7 @@ pub fn describe_codex_change(path: &Path, old: Option<&[u8]>, new: &[u8]) -> Str
         let mut in_secret_table = false;
         for line in text.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix('[')
-                && let Some(header) = rest.split(']').next().map(str::trim)
-            {
+            if let Some(header) = toml_table_header(trimmed) {
                 in_server_table = header.starts_with("mcp_servers.");
                 in_secret_table = in_server_table
                     && (header.ends_with(".env") || header.ends_with(".http_headers"));

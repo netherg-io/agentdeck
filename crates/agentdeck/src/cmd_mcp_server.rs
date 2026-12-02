@@ -447,7 +447,10 @@ fn resolve_current_pool_key(
 }
 
 fn describe(changes: &[Change]) -> Vec<String> {
-    changes.iter().map(Change::describe).collect()
+    changes
+        .iter()
+        .map(agentdeck_core::shared::describe_mcp_change)
+        .collect()
 }
 
 fn skill_dir(
