@@ -972,13 +972,77 @@ pub fn codex_config(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".codex/config.toml"))
 }
 
+/// Standalone Antigravity MCP config (`~/.gemini/config/mcp_config.json`).
+pub fn agy_mcp_config(home: &Path) -> PathBuf {
+    home.join(".gemini/config/mcp_config.json")
+}
+
+/// Existing OpenCode config file (`opencode.jsonc` preferred over `opencode.json`).
+pub fn opencode_config(home: &Path) -> Option<PathBuf> {
+    let dir = home.join(".config/opencode");
+    ["opencode.jsonc", "opencode.json"]
+        .iter()
+        .map(|f| dir.join(f))
+        .find(|p| p.is_file())
+}
+
+/// Extra directories the background sync watcher should observe for MCP edits
+/// (standalone Antigravity and T3 Antigravity profile config dirs).
+pub fn mcp_watch_dirs(home: &Path, t3_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let agy_dir = home.join(".gemini/config");
+    if agy_dir.is_dir() {
+        dirs.push(agy_dir);
+    }
+    if let Some(root) = t3_root
+        && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
+    {
+        for (_, path) in configs {
+            if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
 pub struct McpTargetStatus {
     pub name: String,
     pub detail: String,
 }
 
-/// Read-only MCP overview: redacted canonical list plus per-target state.
-/// OpenCode and standalone agy do not support general MCP sync.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct McpTargetDiff {
+    pub missing: Vec<String>,
+    pub differ: Vec<String>,
+    pub extra: Vec<String>,
+}
+
+impl McpTargetDiff {
+    pub(crate) fn status_detail(&self) -> String {
+        if self.missing.is_empty() && self.differ.is_empty() && self.extra.is_empty() {
+            return "in sync".to_string();
+        }
+        let mut parts = Vec::new();
+        if !self.missing.is_empty() {
+            parts.push(format!("missing {}", self.missing.join(",")));
+        }
+        if !self.differ.is_empty() {
+            parts.push(format!("differ {}", self.differ.join(",")));
+        }
+        if !self.extra.is_empty() {
+            parts.push(format!(
+                "extra {} (needs --prune to remove)",
+                self.extra.join(",")
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+/// Read-only MCP overview: redacted canonical list plus per-target state
+/// across Claude secondaries, Codex, OpenCode, standalone agy, and T3
+/// Antigravity profiles.
 pub fn mcp_status(
     home: &Path,
     paths: &Paths,
@@ -986,7 +1050,6 @@ pub fn mcp_status(
 ) -> (Value, Vec<McpTargetStatus>) {
     let canonical = canonical_mcp_servers(home).unwrap_or_default();
     let redacted = crate::claude::redact_mcp_servers(&Value::Object(canonical.clone()));
-    let antigravity_entry = antigravity_mcp_entry(&canonical);
     let mut targets = Vec::new();
     for secondary in secondaries {
         let path = secondary.join(".claude.json");
@@ -1011,25 +1074,44 @@ pub fn mcp_status(
     let config = codex_config(home);
     targets.push(McpTargetStatus {
         name: format!("codex:{}", config.display()),
-        detail: codex_status_detail(&config, &canonical),
+        detail: codex_mcp_diff(&config, &canonical)
+            .map(|d| d.status_detail())
+            .unwrap_or_else(|e| e),
     });
     let _ = paths;
-    targets.push(McpTargetStatus {
-        name: "opencode".to_string(),
-        detail:
-            "unsupported: no Claude->opencode entry mapping in R3 (mcp section managed by hand)"
-                .to_string(),
-    });
-    targets.push(McpTargetStatus {
-        name: "agy".to_string(),
-        detail: "standalone MCP sync unsupported".to_string(),
-    });
+    match opencode_config(home) {
+        Some(path) => targets.push(McpTargetStatus {
+            name: format!("opencode:{}", path.display()),
+            detail: opencode_mcp_diff(&path, &canonical)
+                .map(|d| d.status_detail())
+                .unwrap_or_else(|e| e),
+        }),
+        None => targets.push(McpTargetStatus {
+            name: "opencode".to_string(),
+            detail: "config missing".to_string(),
+        }),
+    }
+    let agy_path = agy_mcp_config(home);
+    if agy_path.parent().is_some_and(Path::is_dir) {
+        targets.push(McpTargetStatus {
+            name: format!("agy:{}", agy_path.display()),
+            detail: antigravity_mcp_diff(&agy_path, &canonical)
+                .map(|d| d.status_detail())
+                .unwrap_or_else(|e| e),
+        });
+    } else {
+        targets.push(McpTargetStatus {
+            name: "agy".to_string(),
+            detail: "config dir missing".to_string(),
+        });
+    }
     match crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home)) {
         Ok(configs) => targets.extend(configs.into_iter().map(|(name, path)| {
             McpTargetStatus {
                 name,
-                detail: antigravity_mcp_issue(&path, antigravity_entry.as_ref())
-                    .unwrap_or_else(|| "agentdeck registered".into()),
+                detail: antigravity_mcp_diff(&path, &canonical)
+                    .map(|d| d.status_detail())
+                    .unwrap_or_else(|e| e),
             }
         })),
         Err(error) => targets.push(McpTargetStatus {
@@ -1040,52 +1122,532 @@ pub fn mcp_status(
     (redacted, targets)
 }
 
-fn has_mcp_command(entry: &Value) -> bool {
-    entry
-        .get("command")
+fn non_empty_str<'a>(spec: &'a Value, key: &str) -> Option<&'a str> {
+    spec.get(key)
         .and_then(Value::as_str)
-        .is_some_and(|command| !command.trim().is_empty())
+        .filter(|s| !s.trim().is_empty())
 }
 
-pub(crate) fn antigravity_mcp_entry(canonical: &Map<String, Value>) -> Option<Value> {
-    let mut entry = canonical
-        .get(crate::manage::SERVER_NAME)
-        .filter(|e| e.get("type").is_none_or(|t| t == "stdio"))
-        .filter(|e| has_mcp_command(e))?
-        .as_object()?
-        .clone();
-    entry.shift_remove("type");
-    Some(Value::Object(entry))
+fn string_vec(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-pub(crate) fn antigravity_mcp_issue(path: &Path, expected: Option<&Value>) -> Option<String> {
-    let config = match crate::agy::read_mcp_config(path) {
-        Ok((_, config)) => config,
-        Err(error) => return Some(error.to_string()),
+fn string_map(value: Option<&Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return out;
     };
-    let entry = &config["mcpServers"][crate::manage::SERVER_NAME];
-    if !has_mcp_command(entry) {
-        Some("agentdeck MCP server missing".into())
-    } else if expected.is_some_and(|expected| entry != expected) {
-        Some("agentdeck MCP server differs".into())
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for key in keys {
+        let v = match &obj[key] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out.insert(key.clone(), Value::String(v));
+    }
+    out
+}
+
+fn is_legacy_sse(spec: &Value, url: &str) -> bool {
+    spec.get("type").and_then(Value::as_str) == Some("sse")
+        || url.trim_end_matches('/').ends_with("/sse")
+}
+
+/// Convert one canonical Claude `mcpServers` entry into Antigravity's
+/// `mcp_config.json` managed fields (Streamable HTTP or Stdio; legacy SSE is
+/// unsupported by Antigravity and returns `None`).
+pub(crate) fn antigravity_mcp_spec(spec: &Value) -> Option<Value> {
+    let ty = spec.get("type").and_then(Value::as_str);
+    if let Some(url) = non_empty_str(spec, "url") {
+        if !matches!(ty, None | Some("http" | "streamable-http")) || is_legacy_sse(spec, url) {
+            return None;
+        }
+        let mut out = Map::new();
+        out.insert("url".into(), Value::String(url.to_string()));
+        let headers = string_map(spec.get("headers"));
+        if !headers.is_empty() {
+            out.insert("headers".into(), Value::Object(headers));
+        }
+        return Some(Value::Object(out));
+    }
+    if let Some(cmd) = non_empty_str(spec, "command") {
+        if !matches!(ty, None | Some("stdio")) {
+            return None;
+        }
+        let mut out = Map::new();
+        out.insert("command".into(), Value::String(cmd.to_string()));
+        let args = string_vec(spec.get("args"));
+        if !args.is_empty() {
+            out.insert(
+                "args".into(),
+                Value::Array(args.into_iter().map(Value::String).collect()),
+            );
+        }
+        let env = string_map(spec.get("env"));
+        if !env.is_empty() {
+            out.insert("env".into(), Value::Object(env));
+        }
+        if let Some(cwd) = non_empty_str(spec, "cwd") {
+            out.insert("cwd".into(), Value::String(cwd.to_string()));
+        }
+        return Some(Value::Object(out));
+    }
+    None
+}
+
+fn antigravity_entry_matches(have_val: &Value, want_val: &Value) -> bool {
+    let (Some(have), Some(want)) = (have_val.as_object(), want_val.as_object()) else {
+        return false;
+    };
+    if have.contains_key("serverUrl") || have.contains_key("type") {
+        return false;
+    }
+    if want.contains_key("url") {
+        have.get("url") == want.get("url")
+            && string_map(have.get("headers")) == string_map(want.get("headers"))
+            && !have.contains_key("command")
+            && !have.contains_key("args")
+            && !have.contains_key("env")
+            && !have.contains_key("cwd")
     } else {
-        None
+        have.get("command") == want.get("command")
+            && string_vec(have.get("args")) == string_vec(want.get("args"))
+            && string_map(have.get("env")) == string_map(want.get("env"))
+            && non_empty_str(have_val, "cwd") == non_empty_str(want_val, "cwd")
+            && !have.contains_key("url")
+            && !have.contains_key("headers")
     }
 }
 
-fn codex_status_detail(config: &Path, canonical: &Map<String, Value>) -> String {
-    let Ok(bytes) = fs::read(config) else {
-        return "config.toml missing".to_string();
+/// Merge managed Antigravity fields onto an existing entry while keeping
+/// unmanaged Antigravity-only keys (e.g. `disabled`, `variables`).
+fn merge_antigravity_entry(existing: Option<&Value>, want: &Value) -> Value {
+    let mut out = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in [
+        "type",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "url",
+        "serverUrl",
+        "headers",
+    ] {
+        out.shift_remove(key);
+    }
+    if let Some(want_obj) = want.as_object() {
+        for (k, v) in want_obj {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+pub(crate) fn antigravity_mcp_diff(
+    path: &Path,
+    canonical: &Map<String, Value>,
+) -> Result<McpTargetDiff, String> {
+    let (_, config) = crate::agy::read_mcp_config(path).map_err(|e| e.to_string())?;
+    let servers = config.get("mcpServers").and_then(Value::as_object);
+    let mut diff = McpTargetDiff::default();
+    let mut names: Vec<&String> = canonical.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(want) = antigravity_mcp_spec(&canonical[name]) else {
+            continue;
+        };
+        match servers.and_then(|m| m.get(name)) {
+            None => diff.missing.push(name.clone()),
+            Some(have) if !antigravity_entry_matches(have, &want) => diff.differ.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    if let Some(servers) = servers {
+        let mut extras: Vec<String> = servers
+            .keys()
+            .filter(|k| !canonical.contains_key(*k))
+            .cloned()
+            .collect();
+        extras.sort();
+        diff.extra = extras;
+    }
+    Ok(diff)
+}
+
+fn plan_antigravity_mcp(
+    label: &str,
+    path: &Path,
+    canonical: &Map<String, Value>,
+    state_dir: &Path,
+    prune: bool,
+    additive_only: bool,
+) -> anyhow::Result<(Option<Change>, Vec<String>)> {
+    let (old, mut config) = crate::agy::read_mcp_config(path)?;
+    let root = config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("invalid MCP config {}", path.display()))?;
+    let servers = root
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("invalid MCP config {}", path.display()))?;
+    let mut skipped = Vec::new();
+    let mut changed = false;
+    let mut names: Vec<&String> = canonical.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(want) = antigravity_mcp_spec(&canonical[name]) else {
+            skipped.push(name.clone());
+            continue;
+        };
+        match servers.get(name) {
+            None => {
+                servers.insert(name.clone(), want);
+                changed = true;
+            }
+            Some(existing) if !additive_only && !antigravity_entry_matches(existing, &want) => {
+                let merged = merge_antigravity_entry(Some(existing), &want);
+                servers.insert(name.clone(), merged);
+                changed = true;
+            }
+            Some(_) => {}
+        }
+    }
+    if prune && !additive_only {
+        let extras: Vec<String> = servers
+            .keys()
+            .filter(|k| !canonical.contains_key(*k))
+            .cloned()
+            .collect();
+        for extra in extras {
+            servers.shift_remove(&extra);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok((None, skipped));
+    }
+    Ok((
+        Some(Change::WriteFile {
+            backup: old
+                .is_some()
+                .then(|| backup_dest(state_dir, &format!("{label}-mcp_config.json"))),
+            path: path.to_path_buf(),
+            contents: (serde_json::to_string_pretty(&config)? + "\n").into_bytes(),
+            old,
+        }),
+        skipped,
+    ))
+}
+
+/// Convert one canonical Claude `mcpServers` entry into OpenCode's `mcp`
+/// managed fields (`type: "remote"` or `type: "local"`).
+fn opencode_mcp_spec(spec: &Value) -> Option<Value> {
+    let ty = spec.get("type").and_then(Value::as_str);
+    if let Some(url) = non_empty_str(spec, "url") {
+        if !matches!(ty, None | Some("http" | "streamable-http")) || is_legacy_sse(spec, url) {
+            return None;
+        }
+        let mut out = Map::new();
+        out.insert("type".into(), Value::String("remote".into()));
+        out.insert("url".into(), Value::String(url.to_string()));
+        let headers = string_map(spec.get("headers"));
+        if !headers.is_empty() {
+            out.insert("headers".into(), Value::Object(headers));
+        }
+        return Some(Value::Object(out));
+    }
+    if let Some(cmd) = non_empty_str(spec, "command") {
+        if !matches!(ty, None | Some("stdio")) {
+            return None;
+        }
+        let mut argv = vec![Value::String(cmd.to_string())];
+        argv.extend(string_vec(spec.get("args")).into_iter().map(Value::String));
+        let mut out = Map::new();
+        out.insert("type".into(), Value::String("local".into()));
+        out.insert("command".into(), Value::Array(argv));
+        let env = string_map(spec.get("env"));
+        if !env.is_empty() {
+            out.insert("environment".into(), Value::Object(env));
+        }
+        return Some(Value::Object(out));
+    }
+    None
+}
+
+fn opencode_entry_matches(have: &Value, want: &Value) -> bool {
+    let (Some(have), Some(want)) = (have.as_object(), want.as_object()) else {
+        return false;
     };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return "config.toml is not UTF-8".to_string();
+    if have.get("type") != want.get("type") {
+        return false;
+    }
+    if want.get("type").and_then(Value::as_str) == Some("remote") {
+        have.get("url") == want.get("url")
+            && string_map(have.get("headers")) == string_map(want.get("headers"))
+            && !have.contains_key("command")
+            && !have.contains_key("environment")
+    } else {
+        string_vec(have.get("command")) == string_vec(want.get("command"))
+            && string_map(have.get("environment")) == string_map(want.get("environment"))
+            && !have.contains_key("url")
+            && !have.contains_key("headers")
+    }
+}
+
+/// Merge managed OpenCode fields onto an existing entry, preserving unmanaged
+/// keys such as `enabled`, `timeout`, and `oauth`.
+fn merge_opencode_entry(existing: Option<&Value>, want: &Value) -> Value {
+    let mut out = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in ["type", "command", "environment", "url", "headers"] {
+        out.shift_remove(key);
+    }
+    if let Some(want_obj) = want.as_object() {
+        for (k, v) in want_obj {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out.entry("enabled").or_insert(Value::Bool(true));
+    Value::Object(out)
+}
+
+fn read_opencode_jsonc(path: &Path) -> anyhow::Result<(Vec<u8>, String, String, Value)> {
+    let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow::anyhow!("{} is not valid UTF-8", path.display()))?
+        .to_string();
+    let clean = crate::manage::blank_comments(&text);
+    let doc: Value =
+        serde_json::from_str(&clean).with_context(|| format!("cannot parse {}", path.display()))?;
+    anyhow::ensure!(
+        doc.is_object() && doc.get("mcp").is_none_or(Value::is_object),
+        "{} and its mcp section must be objects",
+        path.display()
+    );
+    Ok((bytes, text, clean, doc))
+}
+
+pub(crate) fn opencode_mcp_diff(
+    path: &Path,
+    canonical: &Map<String, Value>,
+) -> Result<McpTargetDiff, String> {
+    let (_, _, _, doc) = read_opencode_jsonc(path).map_err(|e| format!("{e:#}"))?;
+    let servers = doc.get("mcp").and_then(Value::as_object);
+    let mut diff = McpTargetDiff::default();
+    let mut names: Vec<&String> = canonical.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(want) = opencode_mcp_spec(&canonical[name]) else {
+            continue;
+        };
+        match servers.and_then(|m| m.get(name)) {
+            None => diff.missing.push(name.clone()),
+            Some(have) if !opencode_entry_matches(have, &want) => diff.differ.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    if let Some(servers) = servers {
+        let mut extras: Vec<String> = servers
+            .keys()
+            .filter(|k| !canonical.contains_key(*k))
+            .cloned()
+            .collect();
+        extras.sort();
+        diff.extra = extras;
+    }
+    Ok(diff)
+}
+
+/// Byte span `(open_brace, close_brace)` and line indentation of a top-level
+/// `"<key>": { ... }` object in comment-blanked JSON.
+fn top_level_object_span(clean: &str, key: &str) -> Option<(usize, usize, String)> {
+    let b = clean.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if depth == 1 && &clean[start + 1..i.min(b.len())] == key {
+                    let rest = &clean[i + 1..];
+                    let after = rest.trim_start();
+                    if let Some(val) = after.strip_prefix(':') {
+                        let val = val.trim_start();
+                        if val.starts_with('{') {
+                            let open = clean.len() - val.len();
+                            let line_start = clean[..start].rfind('\n').map_or(0, |p| p + 1);
+                            let indent: String = clean[line_start..start]
+                                .chars()
+                                .take_while(|c| c.is_whitespace())
+                                .collect();
+                            let mut j = open + 1;
+                            let mut obj_depth = 1usize;
+                            while j < b.len() && obj_depth > 0 {
+                                match b[j] {
+                                    b'"' => {
+                                        j += 1;
+                                        while j < b.len() && b[j] != b'"' {
+                                            j += if b[j] == b'\\' { 2 } else { 1 };
+                                        }
+                                    }
+                                    b'{' => obj_depth += 1,
+                                    b'}' => obj_depth -= 1,
+                                    _ => {}
+                                }
+                                if obj_depth == 0 {
+                                    return Some((open, j, indent));
+                                }
+                                j += 1;
+                            }
+                            return None;
+                        }
+                    }
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn indent_json_block(pretty: &str, indent: &str) -> String {
+    pretty
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx == 0 {
+                line.to_string()
+            } else {
+                format!("{indent}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn plan_opencode_mcp(
+    path: &Path,
+    canonical: &Map<String, Value>,
+    state_dir: &Path,
+    prune: bool,
+    additive_only: bool,
+) -> anyhow::Result<(Option<Change>, Vec<String>)> {
+    let (old, text, clean, mut doc) = read_opencode_jsonc(path)?;
+    let mut mcp = doc
+        .get("mcp")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut skipped = Vec::new();
+    let mut changed = false;
+    let mut names: Vec<&String> = canonical.keys().collect();
+    names.sort();
+    for name in names {
+        let Some(want) = opencode_mcp_spec(&canonical[name]) else {
+            skipped.push(name.clone());
+            continue;
+        };
+        match mcp.get(name) {
+            None => {
+                mcp.insert(name.clone(), merge_opencode_entry(None, &want));
+                changed = true;
+            }
+            Some(existing) if !additive_only && !opencode_entry_matches(existing, &want) => {
+                let merged = merge_opencode_entry(Some(existing), &want);
+                mcp.insert(name.clone(), merged);
+                changed = true;
+            }
+            Some(_) => {}
+        }
+    }
+    if prune && !additive_only {
+        let extras: Vec<String> = mcp
+            .keys()
+            .filter(|k| !canonical.contains_key(*k))
+            .cloned()
+            .collect();
+        for extra in extras {
+            mcp.shift_remove(&extra);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok((None, skipped));
+    }
+    let new_text = if let Some((open, close, indent)) = top_level_object_span(&clean, "mcp") {
+        if text[open..=close] != clean[open..=close] {
+            anyhow::bail!(
+                "{} mcp section contains comments; edit by hand",
+                path.display()
+            );
+        }
+        let block = indent_json_block(&serde_json::to_string_pretty(&Value::Object(mcp))?, &indent);
+        format!("{}{}{}", &text[..open], block, &text[close + 1..])
+    } else if text == clean {
+        doc.as_object_mut()
+            .unwrap()
+            .insert("mcp".into(), Value::Object(mcp));
+        serde_json::to_string_pretty(&doc)? + "\n"
+    } else {
+        let Some(root_open) = clean.find('{') else {
+            anyhow::bail!("{} has no root object", path.display());
+        };
+        let empty = doc.as_object().is_some_and(Map::is_empty);
+        let block = indent_json_block(&serde_json::to_string_pretty(&Value::Object(mcp))?, "  ");
+        let comma = if empty { "" } else { "," };
+        format!(
+            "{}\n  \"mcp\": {block}{comma}{}",
+            &text[..=root_open],
+            &text[root_open + 1..]
+        )
     };
-    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-        return "config.toml does not parse".to_string();
-    };
-    let mut missing = Vec::new();
-    let mut differ = Vec::new();
-    let mut extra = Vec::new();
+    serde_json::from_str::<Value>(&crate::manage::blank_comments(&new_text))
+        .with_context(|| format!("refusing to write invalid JSONC to {}", path.display()))?;
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "opencode.json".into());
+    Ok((
+        Some(Change::WriteFile {
+            backup: Some(backup_dest(state_dir, &label)),
+            path: path.to_path_buf(),
+            contents: new_text.into_bytes(),
+            old: Some(old),
+        }),
+        skipped,
+    ))
+}
+
+pub(crate) fn codex_mcp_diff(
+    config: &Path,
+    canonical: &Map<String, Value>,
+) -> Result<McpTargetDiff, String> {
+    let bytes = fs::read(config).map_err(|_| "config.toml missing".to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "config.toml is not UTF-8".to_string())?;
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| "config.toml does not parse".to_string())?;
+    let mut diff = McpTargetDiff::default();
     let servers = doc
         .get("mcp_servers")
         .and_then(|i| i.as_table_like())
@@ -1095,37 +1657,47 @@ fn codex_status_detail(config: &Path, canonical: &Map<String, Value>) -> String 
                 .collect::<BTreeSet<String>>()
         })
         .unwrap_or_default();
-    for name in canonical.keys() {
+    let mut names: Vec<&String> = canonical.keys().collect();
+    names.sort();
+    for name in names {
+        if !codex_spec_supported(&canonical[name]) {
+            continue;
+        }
         if !servers.contains(name) {
-            missing.push(name.clone());
-        } else if codex_entry_matches(&doc, name, &canonical[name]) {
-            // in sync
-        } else {
-            differ.push(name.clone());
+            diff.missing.push(name.clone());
+        } else if !codex_entry_matches(&doc, name, &canonical[name]) {
+            diff.differ.push(name.clone());
         }
     }
     for name in &servers {
         if !canonical.contains_key(name) {
-            extra.push(name.clone());
+            diff.extra.push(name.clone());
         }
     }
-    if missing.is_empty() && differ.is_empty() && extra.is_empty() {
-        return "in sync".to_string();
+    Ok(diff)
+}
+
+fn codex_spec_supported(spec: &Value) -> bool {
+    non_empty_str(spec, "url").is_some() || non_empty_str(spec, "command").is_some()
+}
+
+fn toml_string_map_matches(item: Option<&toml_edit::Item>, want_value: Option<&Value>) -> bool {
+    let want = string_map(want_value);
+    let table = item.and_then(|i| i.as_table_like());
+    match (want.is_empty(), table) {
+        (true, None) => true,
+        (true, Some(_)) => false,
+        (false, None) => false,
+        (false, Some(t)) => {
+            let have: BTreeSet<String> = t.iter().map(|(k, _)| k.to_string()).collect();
+            let want_keys: BTreeSet<String> = want.keys().cloned().collect();
+            if have != want_keys {
+                return false;
+            }
+            want.iter()
+                .all(|(k, v)| t.get(k).and_then(|i| i.as_str()) == v.as_str())
+        }
     }
-    let mut parts = Vec::new();
-    if !missing.is_empty() {
-        parts.push(format!("missing {}", missing.join(",")));
-    }
-    if !differ.is_empty() {
-        parts.push(format!("differ {}", differ.join(",")));
-    }
-    if !extra.is_empty() {
-        parts.push(format!(
-            "extra {} (needs --prune to remove)",
-            extra.join(",")
-        ));
-    }
-    parts.join("; ")
 }
 
 fn codex_entry_matches(doc: &toml_edit::DocumentMut, name: &str, spec: &Value) -> bool {
@@ -1136,54 +1708,31 @@ fn codex_entry_matches(doc: &toml_edit::DocumentMut, name: &str, spec: &Value) -
     else {
         return false;
     };
-    if let Some(url) = spec.get("url").and_then(|v| v.as_str()) {
-        return entry.get("url").and_then(|i| i.as_str()) == Some(url);
+    if let Some(url) = non_empty_str(spec, "url") {
+        return entry.get("url").and_then(|i| i.as_str()) == Some(url)
+            && toml_string_map_matches(entry.get("http_headers"), spec.get("headers"));
     }
-    let Some(cmd) = spec.get("command").and_then(|v| v.as_str()) else {
+    let Some(cmd) = non_empty_str(spec, "command") else {
         return false;
     };
     if entry.get("command").and_then(|i| i.as_str()) != Some(cmd) {
         return false;
     }
-    let want_args: Vec<&str> = spec
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    let have_args: Vec<&str> = entry
+    let want_args = string_vec(spec.get("args"));
+    let have_args: Vec<String> = entry
         .get("args")
         .and_then(|i| i.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     if want_args != have_args {
         return false;
     }
     // Env lives in a sibling `[mcp_servers.<name>.env]` table.
-    let want_env: Map<String, Value> = spec
-        .get("env")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let env_table = entry.get("env").and_then(|i| i.as_table_like());
-    match (want_env.is_empty(), env_table) {
-        (true, None) => true,
-        (true, Some(_)) => false,
-        (false, None) => false,
-        (false, Some(t)) => {
-            let have: BTreeSet<String> = t.iter().map(|(k, _)| k.to_string()).collect();
-            let want: BTreeSet<String> = want_env.keys().cloned().collect();
-            if have != want {
-                return false;
-            }
-            want_env.iter().all(|(k, v)| {
-                let want = match v {
-                    Value::String(s) => s.clone(),
-                    _ => v.to_string(),
-                };
-                t.get(k).and_then(|i| i.as_str()) == Some(want.as_str())
-            })
-        }
-    }
+    toml_string_map_matches(entry.get("env"), spec.get("env"))
 }
 
 /// Non-primary Claude instance homes: the MCP sync targets.
@@ -1226,12 +1775,26 @@ pub fn describe_mcp_change(change: &Change) -> String {
     change.describe()
 }
 
-/// Planned MCP sync plus server names skipped for an unknown shape.
+/// Planned MCP sync plus server/target names skipped for an unknown shape or
+/// malformed target config.
 #[allow(clippy::type_complexity)]
 pub fn plan_mcp_sync(
     home: &Path,
     state_dir: &Path,
     secondaries: &[PathBuf],
+    prune: bool,
+) -> anyhow::Result<(Vec<Change>, Vec<String>)> {
+    let t3_root = crate::t3::t3_root_for_home(home);
+    plan_mcp_sync_with_t3(home, state_dir, secondaries, Some(&t3_root), prune)
+}
+
+/// Like [`plan_mcp_sync`], with an explicit T3 root (e.g. GUI Drift `Ctx`).
+#[allow(clippy::type_complexity)]
+pub fn plan_mcp_sync_with_t3(
+    home: &Path,
+    state_dir: &Path,
+    secondaries: &[PathBuf],
+    t3_root: Option<&Path>,
     prune: bool,
 ) -> anyhow::Result<(Vec<Change>, Vec<String>)> {
     let primary_json = home.join(".claude.json");
@@ -1243,51 +1806,104 @@ pub fn plan_mcp_sync(
         }
     }
     let (codex_change, mut skipped) =
-        plan_codex_mcp(&codex_config(home), &canonical, state_dir, prune)?;
+        plan_codex_mcp(&codex_config(home), &canonical, state_dir, prune, false)?;
     changes.extend(codex_change);
-    if let Some(entry) = antigravity_mcp_entry(&canonical) {
-        // A broken T3 settings file or profile config is skipped, never
-        // blocking the Claude/Codex sync planned above.
-        let configs = crate::t3::antigravity_mcp_configs(&crate::t3::t3_root_for_home(home))
-            .unwrap_or_else(|e| {
-                skipped.push(format!("T3 Antigravity ({e:#})"));
-                Vec::new()
-            });
-        for (id, path) in configs {
-            let (old, mut config) = match crate::agy::read_mcp_config(&path) {
-                Ok(read) => read,
-                Err(e) => {
-                    skipped.push(format!("{e:#}"));
-                    continue;
-                }
-            };
-            let server = &mut config["mcpServers"][crate::manage::SERVER_NAME];
-            if *server == entry {
-                continue;
+    if let Some(path) = opencode_config(home) {
+        match plan_opencode_mcp(&path, &canonical, state_dir, prune, false) {
+            Ok((change, more_skipped)) => {
+                changes.extend(change);
+                skipped.extend(more_skipped);
             }
-            *server = entry.clone();
-            changes.push(Change::WriteFile {
-                backup: old
-                    .is_some()
-                    .then(|| backup_dest(state_dir, &format!("{id}-mcp_config.json"))),
-                path,
-                contents: (serde_json::to_string_pretty(&config)? + "\n").into_bytes(),
-                old,
-            });
+            Err(e) => skipped.push(format!("OpenCode ({e:#})")),
         }
     }
+    let agy_path = agy_mcp_config(home);
+    if agy_path.parent().is_some_and(Path::is_dir) {
+        match plan_antigravity_mcp("agy", &agy_path, &canonical, state_dir, prune, false) {
+            Ok((change, more_skipped)) => {
+                changes.extend(change);
+                skipped.extend(more_skipped);
+            }
+            Err(e) => skipped.push(format!("{e:#}")),
+        }
+    }
+    if let Some(root) = t3_root {
+        // A broken T3 settings file or profile config is skipped, never
+        // blocking the Claude/Codex/OpenCode sync planned above.
+        let configs = crate::t3::antigravity_mcp_configs(root).unwrap_or_else(|e| {
+            skipped.push(format!("T3 Antigravity ({e:#})"));
+            Vec::new()
+        });
+        for (id, path) in configs {
+            match plan_antigravity_mcp(&id, &path, &canonical, state_dir, prune, false) {
+                Ok((change, more_skipped)) => {
+                    changes.extend(change);
+                    skipped.extend(more_skipped);
+                }
+                Err(e) => skipped.push(format!("{e:#}")),
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    skipped.retain(|item| seen.insert(item.clone()));
     Ok((changes, skipped))
+}
+
+/// Additive-only MCP sync for background `sync::apply_additive`: adds missing
+/// canonical servers to Codex, OpenCode, standalone Antigravity, and T3
+/// Antigravity profiles. Never overwrites differing servers or removes extras.
+pub(crate) fn plan_additive_mcp_sync(
+    home: &Path,
+    state_dir: &Path,
+    t3_root: Option<&Path>,
+) -> anyhow::Result<Vec<Change>> {
+    let Ok(canonical) = canonical_mcp_servers(home) else {
+        return Ok(Vec::new());
+    };
+    if canonical.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut changes = Vec::new();
+    if let Ok((change, _)) = plan_codex_mcp(&codex_config(home), &canonical, state_dir, false, true)
+    {
+        changes.extend(change);
+    }
+    if let Some(path) = opencode_config(home)
+        && let Ok((change, _)) = plan_opencode_mcp(&path, &canonical, state_dir, false, true)
+    {
+        changes.extend(change);
+    }
+    let agy_path = agy_mcp_config(home);
+    if agy_path.parent().is_some_and(Path::is_dir)
+        && let Ok((change, _)) =
+            plan_antigravity_mcp("agy", &agy_path, &canonical, state_dir, false, true)
+    {
+        changes.extend(change);
+    }
+    if let Some(root) = t3_root
+        && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
+    {
+        for (id, path) in configs {
+            if let Ok((change, _)) =
+                plan_antigravity_mcp(&id, &path, &canonical, state_dir, false, true)
+            {
+                changes.extend(change);
+            }
+        }
+    }
+    Ok(changes)
 }
 
 /// Merge canonical servers into Codex `config.toml` with toml_edit so
 /// comments and unmanaged keys survive byte-identical. Only `command`/`args`
-/// (or `url`) and the `env` table are managed; `startup_timeout_sec`,
+/// (or `url`), `env`, and `http_headers` are managed; `startup_timeout_sec`,
 /// `env_vars` and approval keys are kept. Removal needs `prune`.
 fn plan_codex_mcp(
     config: &Path,
     canonical: &Map<String, Value>,
     state_dir: &Path,
     prune: bool,
+    additive_only: bool,
 ) -> anyhow::Result<(Option<Change>, Vec<String>)> {
     let old_bytes = match fs::read(config) {
         Ok(bytes) => bytes,
@@ -1311,50 +1927,37 @@ fn plan_codex_mcp(
     let mut names: Vec<&String> = canonical.keys().collect();
     names.sort();
     for name in names {
+        if additive_only
+            && doc["mcp_servers"]
+                .as_table_like()
+                .is_some_and(|t| t.contains_key(name))
+        {
+            continue;
+        }
         let spec = &canonical[name];
-        if let Some(url) = spec.get("url").and_then(|v| v.as_str()) {
+        if let Some(url) = non_empty_str(spec, "url") {
             let table = server_table(&mut doc, name, config)?;
             table.remove("command");
             table.remove("args");
             table.remove("env");
             table["url"] = toml_edit::value(url);
-        } else if let Some(cmd) = spec.get("command").and_then(|v| v.as_str()) {
+            write_toml_string_table(table, "http_headers", spec.get("headers"));
+        } else if let Some(cmd) = non_empty_str(spec, "command") {
             let table = server_table(&mut doc, name, config)?;
             table.remove("url");
+            table.remove("http_headers");
             table["command"] = toml_edit::value(cmd);
             let mut args = toml_edit::Array::new();
-            if let Some(list) = spec.get("args").and_then(|v| v.as_array()) {
-                for arg in list.iter().filter_map(|v| v.as_str()) {
-                    args.push(arg);
-                }
+            for arg in string_vec(spec.get("args")) {
+                args.push(arg);
             }
             table["args"] = toml_edit::value(args);
-            match spec.get("env").and_then(|v| v.as_object()) {
-                None => {
-                    table.remove("env");
-                }
-                Some(env) if env.is_empty() => {
-                    table.remove("env");
-                }
-                Some(env) => {
-                    let mut env_table = toml_edit::Table::new();
-                    let mut keys: Vec<&String> = env.keys().collect();
-                    keys.sort();
-                    for key in keys {
-                        let value = match &env[key] {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        env_table[key] = toml_edit::value(value);
-                    }
-                    table["env"] = toml_edit::Item::Table(env_table);
-                }
-            }
+            write_toml_string_table(table, "env", spec.get("env"));
         } else {
             skipped.push(name.clone());
         }
     }
-    if prune {
+    if prune && !additive_only {
         let existing: Vec<String> = doc["mcp_servers"]
             .as_table_like()
             .map(|t| t.iter().map(|(k, _)| k.to_string()).collect())
@@ -1385,6 +1988,21 @@ fn plan_codex_mcp(
     ))
 }
 
+fn write_toml_string_table(table: &mut toml_edit::Table, key: &str, value: Option<&Value>) {
+    let map = string_map(value);
+    if map.is_empty() {
+        table.remove(key);
+        return;
+    }
+    let mut sub = toml_edit::Table::new();
+    for (k, v) in map {
+        if let Some(s) = v.as_str() {
+            sub[&k] = toml_edit::value(s);
+        }
+    }
+    table[key] = toml_edit::Item::Table(sub);
+}
+
 fn server_table<'d>(
     doc: &'d mut toml_edit::DocumentMut,
     name: &str,
@@ -1401,20 +2019,22 @@ fn server_table<'d>(
         .ok_or_else(|| anyhow::anyhow!("{} mcp_servers.{name} is not a table", config.display()))
 }
 
-/// Describe a Codex config change with `env` values redacted (keys stay).
+/// Describe a Codex config change with `env` and `http_headers` values
+/// redacted (keys stay).
 pub fn describe_codex_change(path: &Path, old: Option<&[u8]>, new: &[u8]) -> String {
     let mask = |bytes: &[u8]| -> String {
         let text = String::from_utf8_lossy(bytes);
         let mut out = Vec::new();
-        let mut in_env = false;
+        let mut in_secret_table = false;
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('[') {
-                in_env = trimmed.starts_with("[mcp_servers.") && trimmed.ends_with(".env]");
+                in_secret_table = trimmed.starts_with("[mcp_servers.")
+                    && (trimmed.ends_with(".env]") || trimmed.ends_with(".http_headers]"));
                 out.push(line.to_string());
                 continue;
             }
-            if in_env && let Some((key, _)) = trimmed.split_once('=') {
+            if in_secret_table && let Some((key, _)) = trimmed.split_once('=') {
                 let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
                 out.push(format!("{indent}{} = \"<redacted>\"", key.trim()));
                 continue;
@@ -1461,15 +2081,11 @@ mod tests {
         }
     }
 
-    fn pin_mcp_env(home: &Path) -> McpEnv {
+    fn pin_mcp_env() -> McpEnv {
         let _lock = crate::plugins::test_env_lock();
-        let previous = [
-            ("AGENTDECK_T3_DIR", home.join(".t3")),
-            ("AGENTDECK_CODEX_CONFIG", home.join(".codex/config.toml")),
-        ]
-        .map(|(name, path)| {
+        let previous = ["AGENTDECK_T3_DIR", "AGENTDECK_CODEX_CONFIG"].map(|name| {
             let previous = std::env::var_os(name);
-            unsafe { std::env::set_var(name, path) };
+            unsafe { std::env::remove_var(name) };
             (name, previous)
         });
         McpEnv { _lock, previous }
@@ -2163,7 +2779,7 @@ mod tests {
     #[test]
     fn mcp_sync_adds_updates_and_redacts() {
         let fx = mcp_fixture();
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
         assert!(skipped.is_empty(), "{skipped:?}");
         assert_eq!(changes.len(), 1);
@@ -2213,7 +2829,7 @@ mod tests {
     #[test]
     fn mcp_sync_registers_agentdeck_in_t3_antigravity_profiles() {
         let fx = mcp_fixture();
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
@@ -2266,8 +2882,11 @@ mod tests {
                 .unwrap()
                 .detail
         };
-        assert_eq!(status("antigravity"), "agentdeck MCP server differs");
-        assert_eq!(status("antigravity_8"), "agentdeck MCP server missing");
+        assert_eq!(status("antigravity"), "differ agentdeck");
+        assert_eq!(
+            status("antigravity_8"),
+            "differ agentdeck; extra local (needs --prune to remove)"
+        );
         assert_eq!(
             drift(),
             BTreeSet::from([first.clone(), last.clone(), uninitialized.clone()])
@@ -2318,7 +2937,7 @@ mod tests {
             }
         }
         assert!(drift().is_empty());
-        assert_eq!(status("antigravity"), "agentdeck registered");
+        assert_eq!(status("antigravity"), "in sync");
         assert!(
             plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false)
                 .unwrap()
@@ -2327,14 +2946,14 @@ mod tests {
         );
         let canonical = AGENTDECK_MCP.replace("mcp-server", "new-args");
         fs::write(fx.home.join(".claude.json"), canonical).unwrap();
-        assert_eq!(status("antigravity"), "agentdeck MCP server differs");
+        assert_eq!(status("antigravity"), "differ agentdeck");
         assert_eq!(drift(), BTreeSet::from([first, last, uninitialized]));
     }
 
     #[test]
     fn mcp_sync_skips_missing_codex_and_reports_invalid_config() {
         let fx = mcp_fixture();
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
@@ -2365,7 +2984,7 @@ mod tests {
     #[test]
     fn broken_t3_antigravity_config_is_skipped_not_fatal() {
         let fx = mcp_fixture();
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         fs::write(fx.home.join(".claude.json"), AGENTDECK_MCP).unwrap();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
@@ -2421,7 +3040,7 @@ mod tests {
     #[test]
     fn plugin_registration_preserves_legacy_antigravity_config_after_migration() {
         let fx = fixture("antigravity-mcp-legacy");
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         let root = fx.home.join(".t3");
         let settings = crate::t3::settings_file(&root);
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
@@ -2446,16 +3065,24 @@ mod tests {
             apply_changes(&changes).unwrap();
         };
         register(true);
-        assert!(antigravity_mcp_issue(&legacy, None).is_none());
+        let expected: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "agentdeck": {"type": "stdio", "command": "/bin/agentdeck", "args": ["mcp-server"]}
+        }))
+        .unwrap();
+        let diff = antigravity_mcp_diff(&legacy, &expected).unwrap();
+        assert!(
+            diff.missing.is_empty() && diff.differ.is_empty(),
+            "{diff:?}"
+        );
         fs::rename(&legacy, &config).unwrap();
         register(false);
         assert_eq!(fs::read_to_string(config).unwrap(), original);
     }
 
     #[test]
-    fn mcp_status_lists_redacted_canonical_and_unsupported() {
+    fn mcp_status_lists_redacted_canonical_and_missing_targets() {
         let fx = mcp_fixture();
-        let _env = pin_mcp_env(&fx.home);
+        let _env = pin_mcp_env();
         let (redacted, targets) = mcp_status(&fx.home, &fx.paths, &[]);
         let text = serde_json::to_string(&redacted).unwrap();
         assert!(!text.contains("s3cr3t"), "{text}");
@@ -2463,17 +3090,242 @@ mod tests {
         assert!(
             targets
                 .iter()
-                .any(|t| t.name == "opencode" && t.detail.contains("unsupported"))
+                .any(|t| t.name == "opencode" && t.detail == "config missing"),
+            "{:?}",
+            targets
+                .iter()
+                .map(|t| (&t.name, &t.detail))
+                .collect::<Vec<_>>()
         );
         assert!(
             targets
                 .iter()
-                .any(|t| t.name == "agy" && t.detail.contains("unsupported"))
+                .any(|t| t.name == "agy" && t.detail == "config dir missing")
         );
         assert!(
             targets
                 .iter()
                 .any(|t| t.name.starts_with("codex:") && t.detail.contains("missing"))
+        );
+    }
+
+    #[test]
+    fn mcp_sync_full_cross_harness_antigravity_and_opencode_jsonc() {
+        let fx = fixture("mcp-full");
+        let _env = pin_mcp_env();
+        fs::write(
+            fx.home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "agentdeck": {"type": "stdio", "command": "/bin/agentdeck", "args": ["mcp-server"]},
+                    "computer-use": {
+                        "type": "stdio",
+                        "command": "/bin/cu",
+                        "args": ["mcp"],
+                        "env": {"SECRET_KEY": "env-secret"}
+                    },
+                    "shared": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:8080/mcp",
+                        "headers": {"Authorization": "Bearer hdr-secret"}
+                    },
+                    "legacy-sse": {
+                        "type": "sse",
+                        "url": "http://127.0.0.1:8080/mcp/sse"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Standalone Antigravity with stale serverUrl /sse and unmanaged `disabled`.
+        let agy_cfg = agy_mcp_config(&fx.home);
+        fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &agy_cfg,
+            serde_json::json!({
+                "mcpServers": {
+                    "shared": {"serverUrl": "http://127.0.0.1:8080/mcp/sse", "disabled": false},
+                    "extra-agy": {"command": "/bin/local"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // T3 Antigravity profile with only agentdeck.
+        let root = fx.home.join(".t3");
+        let settings = crate::t3::settings_file(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}"#,
+        )
+        .unwrap();
+        let t3_agy_cfg = crate::t3::antigravity_profile_dir(&root, "antigravity")
+            .unwrap()
+            .join("config/mcp_config.json");
+        fs::create_dir_all(t3_agy_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &t3_agy_cfg,
+            r#"{"mcpServers":{"agentdeck":{"command":"/bin/agentdeck","args":["mcp-server"]}}}"#,
+        )
+        .unwrap();
+
+        // OpenCode JSONC with a comment outside `mcp` and an existing server with `timeout`.
+        let oc_cfg = fx.home.join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(oc_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &oc_cfg,
+            "{\n  \"mcp\": {\n    \"shared\": {\"type\": \"remote\", \"url\": \"http://old/mcp\", \"enabled\": true, \"timeout\": 120000},\n    \"extra-oc\": {\"type\": \"local\", \"command\": [\"/bin/extra\"], \"enabled\": true}\n  },\n  // preserve this comment\n  \"provider\": {}\n}\n",
+        )
+        .unwrap();
+
+        let (changes, skipped) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert_eq!(skipped, vec!["legacy-sse".to_string()]);
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        for c in &changes {
+            let desc = describe_mcp_change(c);
+            assert!(!desc.contains("env-secret"), "leak in {desc}");
+            assert!(!desc.contains("hdr-secret"), "leak in {desc}");
+        }
+        apply_changes(&changes).unwrap();
+
+        // Standalone Antigravity: upgraded serverUrl -> url, kept disabled & extra-agy, synced all non-SSE.
+        let agy_after: Value = serde_json::from_slice(&fs::read(&agy_cfg).unwrap()).unwrap();
+        assert_eq!(
+            agy_after["mcpServers"]["shared"]["url"],
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert!(agy_after["mcpServers"]["shared"].get("serverUrl").is_none());
+        assert_eq!(agy_after["mcpServers"]["shared"]["disabled"], false);
+        assert_eq!(
+            agy_after["mcpServers"]["shared"]["headers"]["Authorization"],
+            "Bearer hdr-secret"
+        );
+        assert_eq!(
+            agy_after["mcpServers"]["computer-use"]["command"],
+            "/bin/cu"
+        );
+        assert_eq!(
+            agy_after["mcpServers"]["computer-use"]["env"]["SECRET_KEY"],
+            "env-secret"
+        );
+        assert!(agy_after["mcpServers"].get("legacy-sse").is_none());
+        assert!(agy_after["mcpServers"].get("extra-agy").is_some());
+
+        // T3 Antigravity profile: received shared + computer-use + agentdeck.
+        let t3_after: Value = serde_json::from_slice(&fs::read(&t3_agy_cfg).unwrap()).unwrap();
+        assert_eq!(
+            t3_after["mcpServers"]["shared"]["url"],
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(t3_after["mcpServers"]["computer-use"]["command"], "/bin/cu");
+        assert_eq!(
+            t3_after["mcpServers"]["agentdeck"]["command"],
+            "/bin/agentdeck"
+        );
+        assert!(t3_after["mcpServers"].get("legacy-sse").is_none());
+
+        // OpenCode JSONC: comment preserved, timeout preserved, all non-SSE servers synced.
+        let oc_raw = fs::read_to_string(&oc_cfg).unwrap();
+        assert!(oc_raw.contains("// preserve this comment"), "{oc_raw}");
+        let oc_after: Value =
+            serde_json::from_str(&crate::manage::blank_comments(&oc_raw)).unwrap();
+        assert_eq!(
+            oc_after["mcp"]["shared"]["url"],
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(oc_after["mcp"]["shared"]["timeout"], 120000);
+        assert_eq!(oc_after["mcp"]["shared"]["enabled"], true);
+        assert_eq!(
+            oc_after["mcp"]["computer-use"]["command"],
+            serde_json::json!(["/bin/cu", "mcp"])
+        );
+        assert_eq!(
+            oc_after["mcp"]["computer-use"]["environment"]["SECRET_KEY"],
+            "env-secret"
+        );
+        assert!(oc_after["mcp"].get("extra-oc").is_some());
+
+        // Idempotent without prune.
+        let (again, _) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], false).unwrap();
+        assert!(again.is_empty(), "{again:?}");
+
+        // --prune removes extras from Antigravity and OpenCode.
+        let (pruned, _) = plan_mcp_sync(&fx.home, &fx.paths.state_dir, &[], true).unwrap();
+        assert_eq!(pruned.len(), 2);
+        apply_changes(&pruned).unwrap();
+        let agy_after: Value = serde_json::from_slice(&fs::read(&agy_cfg).unwrap()).unwrap();
+        assert!(agy_after["mcpServers"].get("extra-agy").is_none());
+        let oc_after: Value = serde_json::from_str(&crate::manage::blank_comments(
+            &fs::read_to_string(&oc_cfg).unwrap(),
+        ))
+        .unwrap();
+        assert!(oc_after["mcp"].get("extra-oc").is_none());
+    }
+
+    #[test]
+    fn additive_mcp_sync_adds_missing_without_overwriting_differing() {
+        let fx = fixture("mcp-additive");
+        let _env = pin_mcp_env();
+        fs::write(
+            fx.home.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "shared": {"type": "http", "url": "http://127.0.0.1:8080/mcp"},
+                    "agentdeck": {"type": "stdio", "command": "/bin/agentdeck", "args": ["mcp-server"]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let root = fx.home.join(".t3");
+        let settings = crate::t3::settings_file(&root);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}"#,
+        )
+        .unwrap();
+        let t3_agy = crate::t3::antigravity_profile_dir(&root, "antigravity")
+            .unwrap()
+            .join("config/mcp_config.json");
+        fs::create_dir_all(t3_agy.parent().unwrap()).unwrap();
+        // `agentdeck` differs (decision); `shared` is missing (additive).
+        fs::write(
+            &t3_agy,
+            r#"{"mcpServers":{"agentdeck":{"command":"/bin/custom","args":["mcp-server"]}}}"#,
+        )
+        .unwrap();
+
+        let items = crate::sync::mcp_items(&fx.home, Some(&root));
+        assert!(
+            items.iter().any(|i| i.instance == "antigravity"
+                && i.kind == crate::sync::ItemKind::Additive
+                && i.detail.contains("shared")),
+            "{items:?}"
+        );
+        assert!(
+            items.iter().any(|i| i.instance == "antigravity"
+                && i.kind == crate::sync::ItemKind::Decision
+                && i.detail.contains("agentdeck")),
+            "{items:?}"
+        );
+
+        let changes = plan_additive_mcp_sync(&fx.home, &fx.paths.state_dir, Some(&root)).unwrap();
+        assert_eq!(changes.len(), 1);
+        apply_changes(&changes).unwrap();
+
+        let after: Value = serde_json::from_slice(&fs::read(&t3_agy).unwrap()).unwrap();
+        assert_eq!(
+            after["mcpServers"]["shared"]["url"],
+            "http://127.0.0.1:8080/mcp"
+        );
+        assert_eq!(
+            after["mcpServers"]["agentdeck"]["command"], "/bin/custom",
+            "additive sync must never overwrite differing server"
         );
     }
 }

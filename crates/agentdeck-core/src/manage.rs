@@ -977,7 +977,7 @@ fn file_label(path: &Path) -> String {
 
 /// JSONC with comments blanked to spaces (same byte offsets), so it parses
 /// as JSON and positions found in it apply to the original text.
-fn blank_comments(text: &str) -> String {
+pub(crate) fn blank_comments(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let (mut i, mut in_str) = (0, false);

@@ -118,8 +118,8 @@ pub fn run(cmd: &SyncCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Change description without secret values (`.claude.json` writes show only
-/// the redacted mcpServers diff).
+/// Change description without secret values (`.claude.json`, Codex `config.toml`,
+/// and MCP JSON/JSONC writes stay redacted).
 fn redact_change(change: &agentdeck_core::Change) -> String {
-    agentdeck_core::claude::describe_change(change)
+    agentdeck_core::shared::describe_mcp_change(change)
 }

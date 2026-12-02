@@ -59,7 +59,15 @@ impl Change {
                     }
                     Some(_)
                         if path.file_name().is_some_and(|name| {
-                            name == "mcp_config.json" || name == "mcp-server-originals.json"
+                            matches!(
+                                name.to_str(),
+                                Some(
+                                    "mcp_config.json"
+                                        | "mcp-server-originals.json"
+                                        | "opencode.json"
+                                        | "opencode.jsonc"
+                                )
+                            )
                         }) =>
                     {
                         format!("write {} (MCP config)", path.display())

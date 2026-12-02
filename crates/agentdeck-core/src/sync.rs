@@ -27,6 +27,7 @@ use crate::{Paths, Registry, claude, codex, shared};
 // The colon keeps this group distinct from every valid registry instance id.
 pub const INSTRUCTIONS_GROUP_ID: &str = "global:instructions";
 pub const BLOCKS_GROUP_ID: &str = "global:agentdeck-blocks";
+pub const MCP_GROUP_ID: &str = "global:mcp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -197,8 +198,76 @@ pub fn restore_blocks(paths: &Paths, home: &Path) -> anyhow::Result<Vec<Change>>
     Ok(changes)
 }
 
-/// Gather global instruction, registry instance (Claude + Codex), and T3
-/// Antigravity MCP drift,
+/// Cross-harness MCP drift against canonical `~/.claude.json`: missing servers
+/// are Additive (safe to auto-create); differing configs and malformed files
+/// are Decision. Extra target-only servers stay local unless `--prune` is run.
+pub fn mcp_items(home: &Path, t3_root: Option<&Path>) -> Vec<SyncItem> {
+    let Ok(canonical) = shared::canonical_mcp_servers(home) else {
+        return Vec::new();
+    };
+    if canonical.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |instance: &str,
+                    harness: &str,
+                    path: PathBuf,
+                    res: Result<shared::McpTargetDiff, String>| match res {
+        Ok(diff) => {
+            if !diff.missing.is_empty() {
+                let mut item = SyncItem::new(
+                    instance,
+                    harness,
+                    ItemKind::Additive,
+                    format!("MCP missing: {}", diff.missing.join(", ")),
+                );
+                item.path = Some(path.clone());
+                out.push(item);
+            }
+            if !diff.differ.is_empty() {
+                let mut item = SyncItem::new(
+                    instance,
+                    harness,
+                    ItemKind::Decision,
+                    format!("MCP differs: {}", diff.differ.join(", ")),
+                );
+                item.path = Some(path);
+                out.push(item);
+            }
+        }
+        Err(detail) => {
+            let mut item = SyncItem::new(instance, harness, ItemKind::Decision, detail);
+            item.path = Some(path);
+            out.push(item);
+        }
+    };
+    let codex = shared::codex_config(home);
+    if codex.is_file() {
+        let res = shared::codex_mcp_diff(&codex, &canonical);
+        push("codex", "codex", codex, res);
+    }
+    if let Some(oc) = shared::opencode_config(home) {
+        let res = shared::opencode_mcp_diff(&oc, &canonical);
+        push("opencode", "opencode", oc, res);
+    }
+    let agy = shared::agy_mcp_config(home);
+    if agy.parent().is_some_and(Path::is_dir) {
+        let res = shared::antigravity_mcp_diff(&agy, &canonical);
+        push("agy", "agy", agy, res);
+    }
+    if let Some(root) = t3_root
+        && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
+    {
+        for (id, path) in configs {
+            let res = shared::antigravity_mcp_diff(&path, &canonical);
+            push(&id, "agy", path, res);
+        }
+    }
+    out
+}
+
+/// Gather global instruction, registry instance (Claude + Codex), cross-harness
+/// MCP drift (Codex, OpenCode, standalone agy, T3 Antigravity),
 /// and T3 registry updates waiting to be applied (newly added enabled instances
 /// and T3 displayName renames, both Additive). T3 provider-instance envelopes
 /// (enabled/config) stay explicit (`t3 sync`), never Drift, so they contribute
@@ -228,22 +297,7 @@ pub fn gather(paths: &Paths, home: &Path, t3_root: Option<&Path>) -> anyhow::Res
             crate::Harness::Opencode | crate::Harness::Agy => {}
         }
     }
-    if let Some(root) = t3_root {
-        let canonical = shared::canonical_mcp_servers(home).unwrap_or_default();
-        if (crate::plugins::plugin_enabled(&reg, crate::plugins::PLUGIN_MCP_SERVER)
-            || canonical.contains_key(crate::manage::SERVER_NAME))
-            && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
-        {
-            let expected = shared::antigravity_mcp_entry(&canonical);
-            for (id, path) in configs {
-                if let Some(detail) = shared::antigravity_mcp_issue(&path, expected.as_ref()) {
-                    let mut item = SyncItem::new(&id, "agy", ItemKind::Decision, detail);
-                    item.path = Some(path);
-                    out.push(item);
-                }
-            }
-        }
-    }
+    out.extend(mcp_items(home, t3_root));
     if let Some(root) = t3_root
         && crate::t3::settings_file(root).is_file()
         && let Ok((pending, _)) = crate::t3::import_t3_enabled(paths, root, true)
@@ -311,10 +365,7 @@ fn classify_claude(id: &str, drift: &claude::Drift) -> SyncItem {
             ItemKind::Decision,
             format!("settings key {key:?} differs"),
         ),
-        claude::Drift::McpServers {
-            primary: Some(_),
-            secondary: None,
-        } => SyncItem::new(
+        claude::Drift::McpServers { additive: true, .. } => SyncItem::new(
             id,
             "claude",
             ItemKind::Additive,
@@ -464,6 +515,9 @@ pub fn apply_additive(
             Err(err) => eprintln!("agentdeck sync: T3 import skipped: {err:#}"),
         }
     }
+    let mcp_changes = shared::plan_additive_mcp_sync(home, &paths.state_dir, t3_root)?;
+    crate::apply_changes(&mcp_changes)?;
+    applied.extend(mcp_changes);
     Ok(applied)
 }
 

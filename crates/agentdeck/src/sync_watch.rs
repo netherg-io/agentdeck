@@ -27,6 +27,7 @@ fn watch_roots(paths: &Paths, home: &Path, t3_root: Option<&Path>) -> Vec<PathBu
             .into_iter()
             .filter_map(|(path, _)| path.parent().map(Path::to_path_buf)),
     );
+    roots.extend(agentdeck_core::shared::mcp_watch_dirs(home, t3_root));
     let Ok(reg) = Registry::load(paths) else {
         return roots;
     };
@@ -87,10 +88,10 @@ pub fn scan_once(
         match sync::apply_additive(paths, home, t3_root) {
             Ok(applied) => {
                 for c in &applied {
-                    // Value-safe: .claude.json writes show only redacted diffs.
+                    // Value-safe: MCP and .claude.json writes show only redacted diffs.
                     eprintln!(
                         "agentdeck sync: {}",
-                        agentdeck_core::claude::describe_change(c)
+                        agentdeck_core::shared::describe_mcp_change(c)
                     );
                 }
             }

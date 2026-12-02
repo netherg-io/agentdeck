@@ -39,12 +39,12 @@ pub enum McpCmd {
     /// Show the canonical MCP list (redacted) plus per-target state.
     /// Read-only.
     List,
-    /// Sync the canonical list to Claude and Codex and register agentdeck
-    /// in T3 Antigravity profiles. Read-only with --dry-run.
+    /// Sync the canonical MCP list to Claude, Codex, OpenCode, and Antigravity
+    /// (standalone + T3 profiles). Read-only with --dry-run.
     Sync {
         #[arg(long)]
         dry_run: bool,
-        /// Remove Codex servers missing from the canonical list.
+        /// Remove target servers missing from the canonical list.
         #[arg(long)]
         prune: bool,
     },
@@ -150,7 +150,11 @@ pub fn run_mcp(paths: &Paths, cmd: McpCmd) -> anyhow::Result<()> {
             let (changes, skipped) =
                 shared::plan_mcp_sync(&home, &paths.state_dir, &secondaries, prune)?;
             for name in &skipped {
-                println!("skip {name}: unknown entry shape, left alone");
+                if name.contains(' ') {
+                    println!("skip {name}");
+                } else {
+                    println!("skip {name}: unsupported entry shape, left alone");
+                }
             }
             if changes.is_empty() {
                 println!("mcp: already in sync");
