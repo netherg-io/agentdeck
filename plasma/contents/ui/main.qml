@@ -28,8 +28,8 @@ PlasmoidItem {
     readonly property string readCommand: "sh -c 'cat -- \"${AGENTDECK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agentdeck}/usage/state.json\" || exit;"
         + " printf \"\\n=== agentdeck panel preferences ===\\n\";"
         + " prefs=\"${AGENTDECK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agentdeck}/ai-usage-visibility.json\";"
-        + " if [ -x \"${prefs%/*}\" ] && [ ! -e \"$prefs\" ] && [ ! -L \"$prefs\" ]; then printf \"{}\";"
-        + " else cat -- \"$prefs\" 2>/dev/null || printf \"null\"; fi'"
+        + " d=\"${prefs%/*}\"; if [ -e \"$prefs\" ] || [ -L \"$prefs\" ]; then cat -- \"$prefs\" 2>/dev/null || printf \"null\";"
+        + " elif [ -x \"$d\" ]; then printf \"{}\"; elif [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; then printf \"{}\"; else printf \"null\"; fi'"
     readonly property var providerLabels: ({
         codex: "Codex", claude: "Claude", antigravity: "Antigravity", "opencode-go": "OpenCode Go",
         openrouter: "OpenRouter", vercel: "Vercel"
@@ -358,10 +358,12 @@ PlasmoidItem {
                     throw new Error("unsupported snapshot")
                 try {
                     const prefs = JSON.parse(result.stdout.slice(split + root.preferenceSeparator.length))
-                    if (prefs && typeof prefs === "object" && !Array.isArray(prefs)) {
+                    if (prefs && typeof prefs === "object" && !Array.isArray(prefs)
+                        && (prefs.order === undefined || Array.isArray(prefs.order))
+                        && (prefs.hidden === undefined || Array.isArray(prefs.hidden))) {
                         root.panelPreferences = {
-                            order: Array.isArray(prefs.order) ? prefs.order : [],
-                            hidden: Array.isArray(prefs.hidden) ? prefs.hidden : []
+                            order: prefs.order || [],
+                            hidden: prefs.hidden || []
                         }
                     }
                 } catch (error) {
