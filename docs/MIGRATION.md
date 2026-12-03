@@ -58,8 +58,8 @@ agentdeck usage doctor
 systemctl --user enable --now agentdeck-daemon.service
 ```
 
-The new daemon keeps writing the old state paths for compatibility with old
-applet builds. `usage doctor` should report fresh state and no disabled T3 refresh.
+The new daemon keeps writing the old state paths during migration.
+`usage doctor` should report fresh state and no disabled T3 refresh.
 
 ## 4. OWNER rollback (before retirement)
 
@@ -70,6 +70,9 @@ systemctl --user enable --now ai-usage.service
 
 The old config and state tree were copied, never moved. If the old collector
 requires quota hooks, restore its registrations from the cleanup backups.
+For live quotas during rollback, use the previous panel integration. The Plasma
+widget reads the AgentDeck daemon's snapshot and marks cached data as stale when
+it stops being refreshed.
 
 ## 5. OWNER retirement (after at least one week)
 
@@ -79,6 +82,5 @@ rm ~/.local/bin/ai-usage*
 rm ~/.config/ai-usage/config.toml ~/.config/ai-usage/secrets.env
 ```
 
-Keep `~/.local/state/ai-usage/` while old applet builds need its `state.json`;
-the new daemon continues writing it. Old generated quota hook scripts are no
-longer needed.
+The new daemon continues writing compatibility snapshots in
+`~/.local/state/ai-usage/`. Old generated quota hook scripts are no longer needed.

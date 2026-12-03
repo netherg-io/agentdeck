@@ -76,39 +76,10 @@ jobs:
       - name: Check
         run: cargo check --all-targets --locked
 
-  applet:
-    name: Check COSMIC applet
-    runs-on: ubuntu-latest
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ hashFiles('Cargo.toml') }}
-
-      - name: Install libcosmic system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev pkg-config
-
-      - name: Check applet
-        run: cargo check -p agentdeck-applet --locked
-
   release-cache:
-    name: Warm release cache (${{ matrix.package }})
+    name: Warm release cache
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [agentdeck, agentdeck-applet]
     env:
       # Must match release.yml so rust-cache keys align and tag builds restore main's cache.
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -123,7 +94,7 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "release-${{ matrix.package }}-${{ hashFiles('Cargo.toml') }}"
+          shared-key: "release-agentdeck-${{ hashFiles('Cargo.toml') }}"
 
       - name: Install system dependencies
         if: steps.rust-cache.outputs.cache-hit != 'true'
@@ -133,4 +104,4 @@ jobs:
 
       - name: Warm release dependencies
         if: steps.rust-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --locked -p ${{ matrix.package }}
+        run: cargo build --release --locked -p agentdeck

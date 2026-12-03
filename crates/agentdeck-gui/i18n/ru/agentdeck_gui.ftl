@@ -228,7 +228,7 @@ nav-usage-sources = Источники
 nav-usage-widget = Панель
 nav-limits = Лимиты
 usage-sources-title = Источники квот
-usage-widget-title = Виджет на панели
+usage-widget-title = Виджет Plasma
 limits-title = Параллельные задачи
 usage-add = Добавить источник
 usage-add-title = Новый источник квот
@@ -244,7 +244,7 @@ usage-optional = { $what } (необязательно)
 usage-instance = Инстанс
 usage-instance-none = Не привязан
 usage-empty = Нет источников квот.
-usage-widget-scope = Скрытые провайдеры пропадают только с панели COSMIC; опрос и роутинг их по-прежнему используют.
+usage-widget-scope = AgentDeck продолжает опрашивать скрытых провайдеров и учитывать их при маршрутизации.
 usage-sources-count = { $count ->
         [one] { $count } источник
         [few] { $count } источника

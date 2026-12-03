@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Id": "io.github.netherguy4.AiUsage",
+        "Name": "AI Usage",
+        "Description": "Quota usage from AgentDeck",
+        "Icon": "office-chart-bar",
+        "Version": "0.1.0",
+        "License": "GPL-3.0-or-later",
+        "Category": "System Information",
+        "Name[ru]": "Квоты ИИ",
+        "Description[ru]": "Остаток квот из AgentDeck"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

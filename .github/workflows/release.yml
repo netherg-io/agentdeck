@@ -15,12 +15,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.package }}
+    name: Build agentdeck and package the Plasma widget
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [agentdeck, agentdeck-applet]
     env:
       # Must match ci.yml release-cache so tags restore main's compiled release dependencies.
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -49,39 +45,44 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "release-${{ matrix.package }}-${{ hashFiles('Cargo.toml') }}"
+          shared-key: "release-agentdeck-${{ hashFiles('Cargo.toml') }}"
           # Tag-scoped caches are unreadable by subsequent tags; main's release-cache saves them.
           save-if: false
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev mold
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev mold zip
 
       - name: Build
         run: |
-          cargo build --release --locked -p ${{ matrix.package }}
+          cargo build --release --locked -p agentdeck
 
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          PACKAGE: ${{ matrix.package }}
         run: |
           mkdir -p dist
-          stage="dist/$PACKAGE-$VERSION-x86_64"
+          stage="dist/agentdeck-$VERSION-x86_64"
           mkdir -p "$stage"
-          install -m 0755 "target/release/$PACKAGE" "$stage/$PACKAGE"
+          install -m 0755 target/release/agentdeck "$stage/agentdeck"
           cp LICENSE README.md "$stage/"
           tar -C dist -czf "$stage.tar.gz" "$(basename "$stage")"
           rm -rf "$stage"
-          if [[ "$PACKAGE" == "agentdeck" ]]; then
-            cp crates/agentdeck/agentdeck.desktop crates/agentdeck/assets/agentdeck.svg dist/
+          cp crates/agentdeck/agentdeck.desktop crates/agentdeck/assets/agentdeck.svg dist/
+          plasmoid_stage="dist/plasmoid"
+          cp -R plasma "$plasmoid_stage"
+          cp LICENSE "$plasmoid_stage/"
+          if [[ "$VERSION" != dry-run ]]; then
+            sed -i "s/\"Version\": \"[^\"]*\"/\"Version\": \"$VERSION\"/" "$plasmoid_stage/metadata.json"
           fi
+          (cd "$plasmoid_stage" && zip -qr ../agentdeck-ai-usage.plasmoid metadata.json contents LICENSE)
+          rm -rf "$plasmoid_stage"
           ls dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.package }}-x86_64
+          name: agentdeck-x86_64
           path: dist/*
           if-no-files-found: error
           # Only hands the files to the publish job; the release keeps them.
@@ -94,14 +95,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: "*-x86_64"
+          name: agentdeck-x86_64
           path: dist
-          merge-multiple: true
 
       - name: Create checksums
         run: |
           cd dist
-          sha256sum ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.tar.gz ./agentdeck-ai-usage.plasmoid > SHA256SUMS
 
       - name: Publish GitHub Release
         env:
@@ -113,4 +113,5 @@ jobs:
             EXTRA+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS dist/agentdeck.desktop dist/agentdeck.svg \
+            dist/agentdeck-ai-usage.plasmoid \
             --generate-notes --verify-tag "${EXTRA[@]}"

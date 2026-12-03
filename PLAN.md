@@ -35,8 +35,7 @@ instance management and API-key balances work independently. License: GPLv3 (ai-
   DeepSeek). `[[usage]]` binds subscription sources to instances; OpenCode Go defaults to `opencode`.
 - Claude and Antigravity quota status lines are removed permanently (owner, 2026-11-13). No quota capture hooks.
   After upgrading, `agentdeck plugin enable ai-usage` removes old hook registrations.
-- ai-usage plugin: subscription cache reads, balance polling and the daemon unit. Only the COSMIC applet stays
-  a separate binary.
+- ai-usage plugin: subscription cache reads, balance polling and the daemon unit. The panel widget targets KDE Plasma 6.
 - Optional systemd user service `agentdeck daemon`: T3 cache reads, balance polling + background sync. Additive changes auto-apply;
   overwrites/deletions wait for a GUI decision via a desktop notification. GUI works without it.
 - T3 itself is not managed (owner, 2026-10-24): no start/stop/service control of T3; agentdeck only edits T3
@@ -74,7 +73,7 @@ instance management and API-key balances work independently. License: GPLv3 (ai-
 |---|---|
 | M0 | Research (read-only): Claude, Codex, OpenCode/agy multi-account mechanics; T3 settings and catalog; ai-usage move; router inventory; Rust stack |
 | M1 | `core` + CLI: registry with flock, Claude/Codex adapters, T3 integration, wrappers (`claude@2`, `.desktop`), pool schema + `pool` commands, shadow-home check/fix, agent-process port, dry-run, backups |
-| M2 | Move ai-usage: git history, usage module on the registry, `agentdeck daemon`, COSMIC applet, migration of the current install (stopping the old service needs owner approval) |
+| M2 | Move ai-usage: git history, usage module on the registry, `agentdeck daemon`, panel widget, migration of the current install (stopping the old service needs owner approval) |
 | M3 | iced GUI: instances + quotas, add wizard with login, drift view, plugins page, processes page, EN/RU |
 | M4 | Background sync in the daemon: inotify + debounce on managed keys, safe auto-apply, notifications |
 | M5 | Shared instructions, skills, MCP |

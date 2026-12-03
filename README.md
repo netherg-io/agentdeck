@@ -2,7 +2,7 @@
 
 Linux-only manager for harness instances and accounts: Claude Code, Codex,
 OpenCode and Antigravity (`agy`). One Rust binary holds the CLI, the iced GUI
-and the usage daemon; the COSMIC panel applet is a separate binary.
+and the usage daemon. The AI Usage panel widget is available for KDE Plasma 6.
 
 What it does:
 
@@ -34,24 +34,27 @@ install -Dm644 crates/agentdeck/agentdeck.desktop "$data_home/applications/agent
 
 For a GitHub release, use the downloaded `agentdeck.svg` and `agentdeck.desktop` as the source files.
 
-COSMIC applet (separate binary, libcosmic required):
+### KDE Plasma 6 widget
+
+Download `agentdeck-ai-usage.plasmoid` from the GitHub release and install it:
 
 ```sh
-cargo install --locked --path crates/agentdeck-applet
+kpackagetool6 --type Plasma/Applet --install agentdeck-ai-usage.plasmoid
 ```
 
-Then add **agentdeck** in the COSMIC panel settings. The applet is strictly for
-AI usage quotas and balances (never Coordinator, Approver, or other modules); it
-reads only the `state.json` the daemon publishes, with no network calls and no
-credentials.
+From a source checkout, pass the `plasma/` directory instead. The widget reads
+quotas and balances from the daemon's `state.json`, uses panel order and visibility
+from `ai-usage-visibility.json`, and masks account emails until clicked.
+
+Then add **AI Usage** to a panel. To update an installed widget, use `--upgrade`
+and restart the shell with `systemctl --user restart plasma-plasmashell`.
+If your Plasma session starts without systemd, log out and back in.
+
+### After upgrading the binary
 
 After installing a new build, running processes keep the old binary:
 
 - Daemon (usage polling, window mapping): `systemctl --user restart agentdeck-daemon`.
-- Applet: restart the panel, not the applet. COSMIC does not respawn a
-  stopped panel applet, so killing `agentdeck-applet` alone leaves it gone
-  until the panel restarts. Kill the `cosmic-panel` process by its PID; the
-  COSMIC session restarts the panel with all its applets.
 - Router hook: nothing to restart, each launch runs the installed binary.
 
 Subscription quotas (`claude`, `codex`, `antigravity`) require
