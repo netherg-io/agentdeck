@@ -1,6 +1,5 @@
-//! Panel widget prefs: usage providers hidden from the COSMIC applet and the
-//! accounts' display order. Written by the agentdeck GUI, read by the applet;
-//! polling and routing ignore it.
+//! Provider visibility and order for the Plasma widget. The agentdeck GUI
+//! writes these preferences; polling and routing ignore them.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;

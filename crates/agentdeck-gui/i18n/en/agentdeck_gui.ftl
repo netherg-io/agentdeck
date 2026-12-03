@@ -223,7 +223,7 @@ nav-usage-sources = Sources
 nav-usage-widget = Panel
 nav-limits = Limits
 usage-sources-title = Quota sources
-usage-widget-title = Panel widget
+usage-widget-title = Plasma widget
 limits-title = Parallel limits
 usage-add = Add source
 usage-add-title = New quota source
@@ -239,7 +239,7 @@ usage-optional = { $what } (optional)
 usage-instance = Instance
 usage-instance-none = Not bound
 usage-empty = No quota sources.
-usage-widget-scope = Hidden providers leave the COSMIC panel only; polling and routing still use them.
+usage-widget-scope = AgentDeck still polls hidden providers and uses them for routing.
 usage-sources-count = { $count ->
         [one] { $count } source
        *[other] { $count } sources

@@ -50,7 +50,7 @@ impl std::error::Error for OldServiceActive {}
 pub struct DaemonPaths {
     /// Canonical state, always 0600.
     pub canonical: PathBuf,
-    /// Runtime copy on tmpfs (applet reads it), default mode.
+    /// Runtime copy on tmpfs, default mode.
     pub runtime: PathBuf,
     /// Old canonical copies, written with identical bytes + 0600 (empty = off).
     pub compat_canonical: Vec<PathBuf>,
@@ -65,8 +65,7 @@ pub struct DaemonPaths {
 }
 
 impl DaemonPaths {
-    /// Production paths for the new daemon. Compat copies point at the old
-    /// ai-usage state files old applet builds still read.
+    /// Production paths for the daemon, including the legacy ai-usage state files.
     pub fn for_agentdeck(state_dir: &Path, runtime_dir: &Path) -> Self {
         let dir = state_dir.join("usage");
         Self {

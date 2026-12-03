@@ -33,8 +33,7 @@ const APPROVER_SUPERVISE_SECS: u64 = 2;
 
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Also write the old ai-usage state paths (the router and the current
-    /// applet still read them). Default on; the migration release removes it.
+    /// Also write the legacy ai-usage state paths used as a fallback.
     #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
     pub compat_write_ai_usage: bool,
     /// Run one cycle without writing anything.

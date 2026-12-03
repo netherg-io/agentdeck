@@ -1,5 +1,5 @@
 //! Quotas module (ai-usage): `[[usage]]` sources with add/remove behind a
-//! change preview, and which providers the COSMIC panel widget shows.
+//! change preview, and which providers the Plasma widget shows.
 
 use std::path::PathBuf;
 

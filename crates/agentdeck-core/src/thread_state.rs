@@ -976,7 +976,7 @@ fn mutate(
     mutate_locked_store(paths, t3_root, id, f)
 }
 
-/// Every thread with saved state, newest update first (for the GUI and applet).
+/// Every thread with saved state, newest update first.
 pub fn list(paths: &Paths) -> Vec<(String, ThreadState)> {
     let mut out: Vec<(String, ThreadState)> = fs::read_dir(paths.state_dir.join("threads"))
         .into_iter()
