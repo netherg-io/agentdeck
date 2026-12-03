@@ -45,6 +45,18 @@ AI usage quotas and balances (never Coordinator, Approver, or other modules); it
 reads only the `state.json` the daemon publishes, with no network calls and no
 credentials.
 
+KDE Plasma 6 widget (QML, no build step) with the same scope: it reads the
+daemon's `state.json` and the panel order and visibility from
+`ai-usage-visibility.json`, masks account emails until clicked, and shows reset
+times, so it needs only Plasma itself:
+
+```sh
+kpackagetool6 --type Plasma/Applet --install plasma     # --upgrade for later builds
+```
+
+Then add **AI Usage** to a panel. After `--upgrade`, restart the shell with
+`systemctl --user restart plasma-plasmashell` to load the new QML.
+
 After installing a new build, running processes keep the old binary:
 
 - Daemon (usage polling, window mapping): `systemctl --user restart agentdeck-daemon`.
