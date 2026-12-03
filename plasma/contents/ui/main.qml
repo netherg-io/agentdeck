@@ -1,7 +1,7 @@
-import QtCore
 import QtQuick
 import QtQuick.Controls as QQC2
 import QtQuick.Layouts
+import QtQuick.Shapes
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasmoid
@@ -14,20 +14,22 @@ PlasmoidItem {
 
     property var accounts: []
     property var revealedEmails: []
+    property string openLine: ""
+    readonly property var panel: panelModel(accounts)
     property real now: Date.now() / 1000
     property string stateMessage: (root.russian ? "Загрузка квот…" : qsTr("Reading quota data…"))
-    readonly property string snapshot: decodeURIComponent(
-        String(StandardPaths.writableLocation(StandardPaths.GenericStateLocation)).replace(/^file:\/\//, ""))
-        + "/agentdeck/usage/state.json"
     property var panelPreferences: ({ order: [], hidden: [] })
     readonly property string preferenceSeparator: "\n=== agentdeck panel preferences ===\n"
-    readonly property string readCommand: "sh -c 'cat -- \"$1\" || exit; printf \"\\n=== agentdeck panel preferences ===\\n\";"
+    readonly property string readCommand: "sh -c 'cat -- \"${AGENTDECK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agentdeck}/usage/state.json\" || exit;"
+        + " printf \"\\n=== agentdeck panel preferences ===\\n\";"
         + " cat -- \"${AGENTDECK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agentdeck}/ai-usage-visibility.json\""
-        + " 2>/dev/null || printf \"{}\"' sh " + "'" + snapshot.replace(/'/g, "'\\''") + "'"
+        + " 2>/dev/null || printf \"{}\"'"
     readonly property var providerLabels: ({
         codex: "Codex", claude: "Claude", antigravity: "Antigravity", "opencode-go": "OpenCode Go",
         openrouter: "OpenRouter", vercel: "Vercel"
     })
+    // Short names keep "provider · scope" rows narrow enough for eight rings.
+    readonly property var lineLabels: ({ antigravity: "AGY" })
     toolTipMainText: (root.russian ? "Квоты ИИ" : qsTr("AI Usage"))
 
     function panelRows(accounts, prefs) {
@@ -58,11 +60,8 @@ PlasmoidItem {
             const visible = group.accounts.filter(account => account.status !== "disabled"
                 && !(account.status === "error" && typeof account.error === "string"
                     && account.error.includes("is disabled in T3 settings.json")))
-            visible.forEach((account, index) => {
-                rows.push(Object.assign({}, account, {
-                    providerHeading: index === 0 ? group.provider : "", providerSize: visible.length
-                }))
-            })
+            for (const account of visible)
+                rows.push(Object.assign({}, account, { providerSize: visible.length }))
         }
         return rows
     }
@@ -115,10 +114,103 @@ PlasmoidItem {
         return Math.max(0, Math.min(100, window.remaining_percent))
     }
 
-    // An exhausted week blocks the 5-hour window of the same scope until the week resets.
-    function blockingWeek(window, windows, fresh) {
-        return window.duration_mins !== 300 ? null
-            : windows.find(other => other.duration_mins === 10080 && effectiveRemaining(other, fresh) < 1) || null
+    // One ring per account and quota scope: the arc is the 5-hour window, the number is the
+    // tightest longer window. Any exhausted window blocks the account until the latest of them resets.
+    function quotaPool(account, windows) {
+        const fresh = account.status === "ok"
+        const readings = windows.map(window => ({ window: window, remaining: effectiveRemaining(window, fresh) }))
+        const tightest = list => list.reduce((a, b) => b.remaining < a.remaining ? b : a, list[0])
+        const short = readings.find(reading => reading.window.duration_mins === 300)
+        const longer = readings.filter(reading => reading !== short)
+        const blocker = readings.filter(reading => reading.remaining < 1)
+            .reduce((a, b) => !a || (b.window.resets_at || 0) > (a.window.resets_at || 0) ? b : a, null)
+        return {
+            account: account, readings: readings,
+            arc: short ? short.remaining : longer.length ? tightest(longer).remaining : 0,
+            number: longer.length ? tightest(longer).remaining : short ? short.remaining : 0,
+            blocker: blocker ? blocker.window : null
+        }
+    }
+
+    function panelModel(rows) {
+        const lines = []
+        const credits = []
+        for (const account of rows) {
+            const owned = balances(account)
+            for (const balance of owned)
+                credits.push({ account: account, text: balanceText(balance),
+                    name: account.providerSize > 1 ? (account.name || account.provider)
+                        : providerLabels[account.provider] || account.provider })
+            const groups = quotaGroups(account)
+            // An account that failed before reporting anything still needs a visible ring.
+            if (!groups.length && !owned.length)
+                groups.push({ scope: "", windows: [] })
+            for (const group of groups) {
+                const key = account.provider + "\n" + group.scope
+                let line = lines.find(line => line.key === key)
+                if (!line) {
+                    line = { key: key, provider: account.provider, scope: group.scope, pools: [], periods: [] }
+                    lines.push(line)
+                }
+                line.pools.push(quotaPool(account, group.windows))
+                for (const window of group.windows)
+                    if (!line.periods.some(period => period.duration_mins === window.duration_mins))
+                        line.periods.push(window)
+            }
+        }
+        for (const line of lines)
+            line.periods.sort((a, b) => (a.duration_mins || Infinity) - (b.duration_mins || Infinity))
+        return { lines: lines, credits: credits }
+    }
+
+    function scopeLabel(scope) {
+        return scope === "Сторонние модели" ? (russian ? "сторонние" : qsTr("third-party")) : scope
+    }
+
+    function lineTitle(line, short) {
+        const name = (short && lineLabels[line.provider]) || providerLabels[line.provider] || line.provider
+        return line.scope ? name + " · " + scopeLabel(line.scope) : name
+    }
+
+    function accountLabel(account) {
+        const email = typeof account.email === "string" ? account.email.trim() : ""
+        const name = account.name || account.provider
+        const label = providerLabels[account.provider] || account.provider
+        if (account.providerSize === 1 && name.toLowerCase() === label.toLowerCase())
+            return ""
+        return email && name.toLowerCase().includes(email.toLowerCase()) ? label : name
+    }
+
+    function ringText(pool) {
+        if (!pool.readings.length)
+            return pool.account.status === "ok" ? "—" : "!"
+        if (!pool.blocker)
+            return String(Math.round(pool.number))
+        const seconds = (pool.blocker.resets_at || 0) - now
+        return seconds > 0 ? shortDuration(seconds) : "0"
+    }
+
+    function poolTooltip(pool, scope) {
+        const email = typeof pool.account.email === "string" ? pool.account.email.trim() : ""
+        const parts = [accountLabel(pool.account) || (email ? maskedEmail(email) : lineTitle(
+            { provider: pool.account.provider, scope: scope }, false))]
+        for (const reading of pool.readings) {
+            const reset = resetText(reading.window)
+            parts.push(periodLabel(reading.window, scope) + ": " + Math.round(reading.remaining) + "%"
+                + (reset ? (russian ? " · сброс через " : qsTr(" · resets in ")) + reset : ""))
+        }
+        const state = accountState(pool.account)
+        if (state) {
+            const detail = accountDetail(pool.account)
+            parts.push(state + (detail ? " · " + detail : ""))
+        }
+        return parts.join("\n")
+    }
+
+    function shortDuration(seconds) {
+        const [d, h, m] = russian ? ["д", "ч", "м"] : ["d", "h", "m"]
+        return seconds >= 86400 ? Math.floor(seconds / 86400) + d
+            : seconds >= 3600 ? Math.floor(seconds / 3600) + h : Math.max(1, Math.floor(seconds / 60)) + m
     }
 
     function duration(seconds) {
@@ -178,6 +270,7 @@ PlasmoidItem {
 
     onExpandedChanged: {
         root.revealedEmails = []
+        root.openLine = ""
         if (root.expanded)
             quotaSource.connectSource(root.readCommand)
     }
@@ -237,11 +330,10 @@ PlasmoidItem {
     }
 
     fullRepresentation: ColumnLayout {
-        Layout.minimumWidth: Kirigami.Units.gridUnit * 15
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 18
         Layout.preferredWidth: Kirigami.Units.gridUnit * 24
-        Layout.minimumHeight: Kirigami.Units.gridUnit * 12
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 25
-        spacing: Kirigami.Units.smallSpacing
+        Layout.preferredHeight: implicitHeight
+        spacing: 0
 
         RowLayout {
             Layout.fillWidth: true
@@ -258,9 +350,10 @@ PlasmoidItem {
             }
 
             PlasmaComponents.Label {
-                visible: root.accounts.length > 0
-                text: root.russian ? "Остаток" : qsTr("Remaining")
-                color: Kirigami.Theme.textColor
+                visible: root.panel.lines.length > 0
+                text: root.russian ? "дуга — 5 ч · число — неделя" : qsTr("arc: 5 h · number: week")
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
             }
         }
 
@@ -270,318 +363,389 @@ PlasmoidItem {
             Layout.fillWidth: true
             Layout.leftMargin: root.inset
             Layout.rightMargin: root.inset
+            Layout.bottomMargin: Kirigami.Units.largeSpacing
             wrapMode: Text.Wrap
         }
 
         PlasmaComponents.ScrollView {
+            id: scroll
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.preferredHeight: body.implicitHeight
             contentWidth: availableWidth
+            contentHeight: body.implicitHeight
             QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
-            ListView {
-                clip: true
-                bottomMargin: Kirigami.Units.largeSpacing
-                model: root.accounts
-                delegate: ColumnLayout {
-                    id: account
-                    required property int index
-                    required property var modelData
-                    readonly property var groups: root.quotaGroups(modelData)
-                    readonly property var credits: root.balances(modelData)
-                    readonly property string stateText: root.accountState(modelData)
-                    readonly property string email: typeof modelData.email === "string" ? modelData.email.trim() : ""
-                    readonly property string emailKey: JSON.stringify([modelData.id, email])
-                    readonly property bool emailRevealed: email.length > 0 && root.revealedEmails.indexOf(emailKey) >= 0
-                    readonly property bool fresh: modelData.status === "ok"
-                    readonly property string displayName: {
-                        const name = modelData.name || modelData.provider
-                        const label = root.providerLabels[modelData.provider] || modelData.provider
-                        if (modelData.providerSize === 1 && name.toLowerCase() === label.toLowerCase())
-                            return ""
-                        return email && name.toLowerCase().includes(email.toLowerCase()) ? label : name
-                    }
-                    width: ListView.view.width
-                    spacing: Kirigami.Units.smallSpacing
+            ColumnLayout {
+                id: body
+                width: scroll.availableWidth
+                spacing: 0
 
-                    RowLayout {
-                        visible: account.modelData.providerHeading.length > 0
+                // Measures "100%" with the exact font of the percent cells below.
+                PlasmaComponents.Label {
+                    id: percentProbe
+                    visible: false
+                    text: "100%"
+                    font: Kirigami.Theme.smallFont
+                    Component.onCompleted: font.weight = Font.DemiBold
+                }
+
+                Repeater {
+                    model: root.panel.lines
+
+                    ColumnLayout {
+                        id: line
+                        required property int index
+                        required property var modelData
+                        readonly property bool open: root.openLine === modelData.key
                         Layout.fillWidth: true
-                        Layout.leftMargin: root.inset
-                        Layout.rightMargin: root.inset
-                        Layout.topMargin: account.index === 0 ? Kirigami.Units.smallSpacing : Kirigami.Units.largeSpacing
-                        spacing: Kirigami.Units.largeSpacing
+                        Layout.leftMargin: root.inset - Kirigami.Units.smallSpacing
+                        Layout.rightMargin: root.inset - Kirigami.Units.smallSpacing
+                        spacing: 0
 
-                        Kirigami.Heading {
-                            level: 4
-                            font.weight: Font.Bold
-                            text: root.providerLabels[account.modelData.providerHeading] || account.modelData.providerHeading
-                            textFormat: Text.PlainText
+                        Kirigami.Separator {
+                            visible: line.index > 0 && !line.open
+                                && root.openLine !== root.panel.lines[line.index - 1].key
+                            Layout.fillWidth: true
+                            Layout.leftMargin: Kirigami.Units.smallSpacing
+                            Layout.rightMargin: Kirigami.Units.smallSpacing
                         }
 
-                        Rectangle {
+                        QQC2.AbstractButton {
+                            id: toggle
                             Layout.fillWidth: true
-                            implicitHeight: 1
-                            color: Kirigami.Theme.textColor
-                            opacity: 0.25
-                        }
-                    }
+                            implicitHeight: lineRow.implicitHeight + 2 * Kirigami.Units.smallSpacing
+                            Accessible.name: root.lineTitle(line.modelData, false)
+                            Accessible.role: Accessible.Button
+                            onClicked: root.openLine = line.open ? "" : line.modelData.key
 
-                    Rectangle {
-                        visible: account.index > 0 && !account.modelData.providerHeading
-                        Layout.fillWidth: true
-                        Layout.leftMargin: root.inset
-                        Layout.rightMargin: root.inset
-                        implicitHeight: 1
-                        Layout.topMargin: Kirigami.Units.smallSpacing
-                        color: Kirigami.Theme.textColor
-                        opacity: 0.17
-                    }
-
-                    RowLayout {
-                        visible: account.displayName.length > 0 || account.email.length > 0
-                        Layout.fillWidth: true
-                        Layout.leftMargin: root.inset
-                        Layout.rightMargin: root.inset
-                        Layout.topMargin: account.modelData.providerHeading ? 0 : Kirigami.Units.smallSpacing
-
-                        PlasmaComponents.Label {
-                            id: accountName
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            text: account.displayName
-                            textFormat: Text.PlainText
-                            font: Kirigami.Theme.smallFont
-                            elide: Text.ElideRight
-                            HoverHandler { id: accountHover }
-                            PlasmaComponents.ToolTip {
-                                visible: accountHover.hovered && accountName.truncated
-                                text: accountName.text
+                            background: Rectangle {
+                                radius: Kirigami.Units.cornerRadius
+                                color: Kirigami.Theme.highlightColor
+                                opacity: line.open ? 0.14 : toggle.hovered ? 0.07 : 0
                             }
-                        }
-
-                        PlasmaComponents.ToolButton {
-                            id: emailButton
-                            visible: account.email.length > 0
-                            Layout.minimumWidth: 0
-                            Layout.preferredWidth: Math.min(implicitWidth, (account.width - 2 * root.inset)
-                                * (account.emailRevealed ? 0.67 : 0.55))
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
-                            padding: 0
-                            text: !account.email ? "" : account.emailRevealed ? account.email
-                                : root.maskedEmail(account.email)
-                            readonly property string actionLabel: account.emailRevealed
-                                ? (root.russian ? "Скрыть адрес почты" : qsTr("Hide email address"))
-                                : (root.russian ? "Показать адрес почты" : qsTr("Show email address"))
-                            Accessible.name: actionLabel + ": " + text
-                            onClicked: root.toggleEmail(account.emailKey)
 
                             contentItem: RowLayout {
-                                spacing: Kirigami.Units.smallSpacing
-                                Kirigami.Icon {
-                                    source: account.emailRevealed ? "view-hidden-symbolic" : "view-visible-symbolic"
-                                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                                id: lineRow
+                                spacing: Kirigami.Units.largeSpacing
+
+                                RowLayout {
+                                    Layout.fillWidth: false
+                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                                    Layout.maximumWidth: Kirigami.Units.gridUnit * 7
+                                    Layout.leftMargin: Kirigami.Units.smallSpacing
+                                    spacing: Kirigami.Units.smallSpacing
+
+                                    Kirigami.Icon {
+                                        source: line.open ? "go-down-symbolic" : "go-next-symbolic"
+                                        Layout.preferredWidth: Kirigami.Units.iconSizes.small * 0.75
+                                        Layout.preferredHeight: Kirigami.Units.iconSizes.small * 0.75
+                                        opacity: 0.6
+                                    }
+                                    PlasmaComponents.Label {
+                                        id: lineName
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        text: root.lineTitle(line.modelData, true)
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                    }
                                 }
-                                PlasmaComponents.Label {
-                                    id: emailLabel
+
+                                Flow {
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
-                                    text: emailButton.text
-                                    textFormat: Text.PlainText
-                                    font: Kirigami.Theme.smallFont
-                                    elide: Text.ElideRight
+                                    Layout.topMargin: Kirigami.Units.smallSpacing
+                                    Layout.bottomMargin: Kirigami.Units.smallSpacing
+                                    spacing: Kirigami.Units.smallSpacing
+
+                                    Repeater {
+                                        model: line.modelData.pools
+
+                                        Item {
+                                            id: ring
+                                            required property var modelData
+                                            readonly property real size: Kirigami.Units.gridUnit * 1.4
+                                            readonly property real stroke: Math.max(2, Math.round(size / 10))
+                                            readonly property bool blocked: modelData.blocker !== null
+                                                || (!modelData.readings.length && modelData.account.status !== "ok")
+                                            readonly property color arcColor: blocked ? Kirigami.Theme.negativeTextColor
+                                                : modelData.arc <= 10 ? Kirigami.Theme.neutralTextColor
+                                                : Kirigami.Theme.highlightColor
+                                            implicitWidth: size
+                                            implicitHeight: size
+                                            opacity: modelData.account.status === "stale" ? 0.5 : 1
+
+                                            Shape {
+                                                anchors.fill: parent
+                                                preferredRendererType: Shape.CurveRenderer
+
+                                                ShapePath {
+                                                    strokeColor: Qt.alpha(Kirigami.Theme.textColor, 0.15)
+                                                    strokeWidth: ring.stroke
+                                                    fillColor: "transparent"
+                                                    PathAngleArc {
+                                                        centerX: ring.size / 2; centerY: ring.size / 2
+                                                        radiusX: (ring.size - ring.stroke) / 2; radiusY: radiusX
+                                                        startAngle: -90; sweepAngle: 360
+                                                    }
+                                                }
+                                                ShapePath {
+                                                    strokeColor: ring.arcColor
+                                                    strokeWidth: ring.stroke
+                                                    fillColor: "transparent"
+                                                    capStyle: ShapePath.FlatCap
+                                                    PathAngleArc {
+                                                        centerX: ring.size / 2; centerY: ring.size / 2
+                                                        radiusX: (ring.size - ring.stroke) / 2; radiusY: radiusX
+                                                        startAngle: -90
+                                                        sweepAngle: ring.blocked ? 360 : 3.6 * ring.modelData.arc
+                                                    }
+                                                }
+                                            }
+
+                                            PlasmaComponents.Label {
+                                                anchors.centerIn: parent
+                                                text: root.ringText(ring.modelData)
+                                                font.pixelSize: Math.round(ring.size * 0.38)
+                                                font.weight: Font.DemiBold
+                                                font.features: { "tnum": 1 }
+                                                color: ring.blocked ? Kirigami.Theme.negativeTextColor
+                                                    : root.remainingColor(ring.modelData.number)
+                                            }
+
+                                            Accessible.role: Accessible.StaticText
+                                            Accessible.name: root.poolTooltip(ring.modelData, line.modelData.scope)
+                                            HoverHandler { id: ringHover }
+                                            PlasmaComponents.ToolTip {
+                                                visible: ringHover.hovered
+                                                text: ring.Accessible.name
+                                            }
+                                        }
+                                    }
+                                }
+
+                                PlasmaComponents.Label {
+                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 1.6
+                                    Layout.rightMargin: Kirigami.Units.smallSpacing
+                                    horizontalAlignment: Text.AlignRight
+                                    text: line.modelData.pools.filter(pool => pool.readings.length && !pool.blocker).length
+                                        + "/" + line.modelData.pools.length
+                                    font.weight: Font.DemiBold
+                                    font.features: { "tnum": 1 }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: line.open
+                            Layout.fillWidth: true
+                            Layout.leftMargin: Kirigami.Units.smallSpacing
+                            Layout.rightMargin: Kirigami.Units.smallSpacing
+                            Layout.bottomMargin: Kirigami.Units.largeSpacing
+                            spacing: Kirigami.Units.smallSpacing / 2
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: Kirigami.Units.largeSpacing
+                                Item { Layout.preferredWidth: Kirigami.Units.gridUnit * 7 }
+                                Repeater {
+                                    model: line.modelData.periods
+                                    PlasmaComponents.Label {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Layout.preferredWidth: 1
+                                        text: root.periodLabel(modelData, line.modelData.scope)
+                                        font: Kirigami.Theme.smallFont
+                                        opacity: 0.7
+                                    }
                                 }
                             }
 
-                            PlasmaComponents.ToolTip {
-                                visible: emailButton.hovered
-                                text: account.emailRevealed && emailLabel.truncated
-                                    ? account.email : emailButton.actionLabel
-                            }
-                        }
+                            Repeater {
+                                model: line.open ? line.modelData.pools : []
 
-                    }
+                                ColumnLayout {
+                                    id: detail
+                                    required property int index
+                                    required property var modelData
+                                    readonly property string email: typeof modelData.account.email === "string"
+                                        ? modelData.account.email.trim() : ""
+                                    readonly property string emailKey: JSON.stringify([modelData.account.id, email])
+                                    readonly property bool emailRevealed: email.length > 0
+                                        && root.revealedEmails.indexOf(emailKey) >= 0
+                                    readonly property string stateText: root.accountState(modelData.account)
+                                    Layout.fillWidth: true
+                                    spacing: 0
 
-                    PlasmaComponents.Label {
-                        id: accountStatus
-                        visible: account.stateText.length > 0
-                        Layout.fillWidth: true
-                        Layout.leftMargin: root.inset
-                        Layout.rightMargin: root.inset
-                        readonly property string detail: root.accountDetail(account.modelData)
-                        text: account.stateText + (detail ? " · " + detail : "")
-                        textFormat: Text.PlainText
-                        font: Kirigami.Theme.smallFont
-                        color: account.modelData.status === "stale" ? Kirigami.Theme.neutralTextColor
-                            : Kirigami.Theme.negativeTextColor
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 2
-                        elide: Text.ElideRight
-                        HoverHandler { id: statusHover }
-                        PlasmaComponents.ToolTip {
-                            visible: statusHover.hovered && accountStatus.truncated
-                            text: accountStatus.text
-                        }
-                    }
-
-                    Repeater {
-                        model: account.groups
-
-                        RowLayout {
-                            id: quotaGroup
-                            required property var modelData
-                            Layout.fillWidth: true
-                            Layout.leftMargin: root.inset
-                            Layout.rightMargin: root.inset
-                            spacing: Kirigami.Units.largeSpacing
-
-                            PlasmaComponents.Label {
-                                visible: quotaGroup.modelData.scope.length > 0
-                                Layout.preferredWidth: Kirigami.Units.gridUnit * 5
-                                Layout.minimumWidth: 0
-                                Layout.alignment: Qt.AlignTop
-                                text: quotaGroup.modelData.scope === "Сторонние модели"
-                                    ? (root.russian ? "Сторонние" : qsTr("Third-party"))
-                                    : quotaGroup.modelData.scope
-                                Accessible.name: quotaGroup.modelData.scope
-                                textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                            }
-
-                            GridLayout {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                columns: Math.max(1, Math.min(quotaGroup.modelData.windows.length,
-                                    3, Math.floor(width / (Kirigami.Units.gridUnit * 3.5))))
-                                columnSpacing: Kirigami.Units.largeSpacing
-                                rowSpacing: Kirigami.Units.smallSpacing
-
-                                Repeater {
-                                    model: quotaGroup.modelData.windows
-
-                                    ColumnLayout {
-                                        id: period
-                                        required property var modelData
-                                        readonly property var blocker: root.blockingWeek(modelData,
-                                            quotaGroup.modelData.windows, account.fresh)
-                                        readonly property real remaining: blocker ? 0
-                                            : root.effectiveRemaining(modelData, account.fresh)
-                                        readonly property string reset: remaining < 100
-                                            ? root.resetText(blocker || modelData) : ""
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        Layout.preferredWidth: 1
-                                        Layout.minimumWidth: 0
-                                        Layout.alignment: Qt.AlignTop
-                                        spacing: 0
+                                        spacing: Kirigami.Units.largeSpacing
 
+                                        // Matches the ring row: the number sits under the line name, cells under the rings.
                                         RowLayout {
-                                            Layout.fillWidth: true
+                                            readonly property real indent: Kirigami.Units.iconSizes.small * 0.75
+                                                + Kirigami.Units.smallSpacing
+                                            Layout.fillWidth: false
+                                            Layout.leftMargin: indent
+                                            Layout.preferredWidth: Kirigami.Units.gridUnit * 7 - indent
+                                            Layout.maximumWidth: Kirigami.Units.gridUnit * 7 - indent
+                                            spacing: Kirigami.Units.smallSpacing
+
+                                            // Same order as the rings above; the full name is in the tooltip.
                                             PlasmaComponents.Label {
+                                                id: detailName
+                                                visible: line.modelData.pools.length > 1
+                                                text: "#" + (detail.index + 1)
+                                                font: Kirigami.Theme.smallFont
+                                                HoverHandler { id: nameHover }
+                                                PlasmaComponents.ToolTip {
+                                                    visible: nameHover.hovered && text.length > 0
+                                                    text: root.accountLabel(detail.modelData.account)
+                                                }
+                                            }
+
+                                            // A plain label, not a ToolButton: button padding pushed it off the row's text line.
+                                            PlasmaComponents.Label {
+                                                id: emailLabel
+                                                visible: detail.email.length > 0
                                                 Layout.fillWidth: true
                                                 Layout.minimumWidth: 0
-                                                text: root.periodLabel(period.modelData, quotaGroup.modelData.scope)
+                                                text: detail.emailRevealed ? detail.email : root.maskedEmail(detail.email)
                                                 textFormat: Text.PlainText
+                                                font: Kirigami.Theme.smallFont
+                                                opacity: emailHover.hovered || activeFocus ? 1 : 0.7
                                                 elide: Text.ElideRight
-                                            }
-
-                                            PlasmaComponents.Label {
-                                                text: qsTr("%1%").arg(Math.round(period.remaining))
-                                                font.weight: Font.DemiBold
-                                                font.features: { "tnum": 1 }
-                                                color: root.remainingColor(period.remaining)
-                                            }
-                                        }
-
-                                        PlasmaComponents.ProgressBar {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: Kirigami.Units.smallSpacing
-                                            padding: 0
-                                            Accessible.name: period.modelData.label
-                                            Accessible.description: period.reset
-                                            from: 0
-                                            to: 100
-                                            value: period.remaining
-
-                                            background: Rectangle {
-                                                radius: height / 2
-                                                color: Kirigami.Theme.textColor
-                                                opacity: 0.15
-                                            }
-
-                                            contentItem: Item {
-                                                Rectangle {
-                                                    width: parent.width * period.remaining / 100
-                                                    height: parent.height
-                                                    radius: height / 2
-                                                    color: period.remaining <= 10 ? Kirigami.Theme.neutralTextColor
-                                                        : Kirigami.Theme.highlightColor
+                                                activeFocusOnTab: true
+                                                readonly property string actionLabel: detail.emailRevealed
+                                                    ? (root.russian ? "Скрыть адрес почты" : qsTr("Hide email address"))
+                                                    : (root.russian ? "Показать адрес почты" : qsTr("Show email address"))
+                                                Accessible.role: Accessible.Button
+                                                Accessible.name: actionLabel + ": " + text
+                                                Accessible.onPressAction: root.toggleEmail(detail.emailKey)
+                                                Keys.onSpacePressed: root.toggleEmail(detail.emailKey)
+                                                Keys.onReturnPressed: root.toggleEmail(detail.emailKey)
+                                                TapHandler { onTapped: root.toggleEmail(detail.emailKey) }
+                                                HoverHandler { id: emailHover; cursorShape: Qt.PointingHandCursor }
+                                                PlasmaComponents.ToolTip {
+                                                    visible: emailHover.hovered
+                                                    text: detail.emailRevealed && emailLabel.truncated
+                                                        ? detail.email : emailLabel.actionLabel
                                                 }
                                             }
                                         }
 
-                                        RowLayout {
-                                            visible: period.reset.length > 0
-                                            Layout.fillWidth: true
-                                            Layout.topMargin: Kirigami.Units.smallSpacing / 2
-                                            spacing: Kirigami.Units.smallSpacing / 2
-                                            opacity: 0.75
+                                        Repeater {
+                                            model: line.modelData.periods
 
-                                            Kirigami.Icon {
-                                                source: "view-refresh-symbolic"
-                                                Layout.preferredWidth: Kirigami.Units.iconSizes.small * 0.75
-                                                Layout.preferredHeight: Kirigami.Units.iconSizes.small * 0.75
-                                            }
-                                            PlasmaComponents.Label {
+                                            RowLayout {
+                                                id: cell
+                                                required property var modelData
+                                                readonly property var reading: detail.modelData.readings.find(reading =>
+                                                    reading.window.duration_mins === modelData.duration_mins) || null
                                                 Layout.fillWidth: true
+                                                Layout.preferredWidth: 1
                                                 Layout.minimumWidth: 0
-                                                text: period.reset
-                                                font: Kirigami.Theme.smallFont
-                                                elide: Text.ElideRight
+                                                spacing: Kirigami.Units.smallSpacing
+
+                                                PlasmaComponents.Label {
+                                                    // Fixed width so reset times start at one x for 0%…100%.
+                                                    Layout.preferredWidth: Math.max(implicitWidth, percentProbe.implicitWidth)
+                                                    text: cell.reading ? Math.round(cell.reading.remaining) + "%" : "—"
+                                                    // One font size across the row keeps every label on the same text line.
+                                                    font: Kirigami.Theme.smallFont
+                                                    // font.weight next to font: is a QML error; set it once the font is copied.
+                                                    Component.onCompleted: font.weight = Font.DemiBold
+                                                    color: cell.reading ? root.remainingColor(cell.reading.remaining)
+                                                        : Kirigami.Theme.disabledTextColor
+                                                }
+                                                PlasmaComponents.Label {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    text: cell.reading ? root.resetText(cell.reading.window) : ""
+                                                    font: Kirigami.Theme.smallFont
+                                                    opacity: 0.7
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                HoverHandler { id: cellHover }
+                                                PlasmaComponents.ToolTip {
+                                                    visible: cellHover.hovered && text.length > 0
+                                                    text: cell.reading ? root.resetTooltip(cell.reading.window) : ""
+                                                }
                                             }
                                         }
+                                    }
 
-                                        HoverHandler { id: periodHover }
-                                        PlasmaComponents.ToolTip {
-                                            visible: periodHover.hovered && text.length > 0
-                                            text: root.resetTooltip(period.blocker || period.modelData)
-                                        }
+                                    PlasmaComponents.Label {
+                                        visible: detail.stateText.length > 0
+                                        Layout.fillWidth: true
+                                        readonly property string more: root.accountDetail(detail.modelData.account)
+                                        text: detail.stateText + (more ? " · " + more : "")
+                                        textFormat: Text.PlainText
+                                        font: Kirigami.Theme.smallFont
+                                        color: detail.modelData.account.status === "stale"
+                                            ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.negativeTextColor
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                Kirigami.Separator {
+                    visible: root.panel.lines.length > 0 && root.panel.credits.length > 0
+                        && root.openLine !== root.panel.lines[root.panel.lines.length - 1].key
+                    Layout.fillWidth: true
+                    Layout.leftMargin: root.inset
+                    Layout.rightMargin: root.inset
+                }
+
+                Flow {
+                    visible: root.panel.credits.length > 0
+                    Layout.fillWidth: true
+                    Layout.leftMargin: root.inset
+                    Layout.rightMargin: root.inset
+                    Layout.topMargin: Kirigami.Units.smallSpacing * 2
+                    Layout.bottomMargin: Kirigami.Units.largeSpacing
+                    spacing: Kirigami.Units.gridUnit
 
                     Repeater {
-                        model: account.credits
+                        model: root.panel.credits
 
                         RowLayout {
+                            id: credit
                             required property var modelData
-                            Layout.fillWidth: true
-                            Layout.leftMargin: root.inset
-                            Layout.rightMargin: root.inset
+                            readonly property string stateText: root.accountState(modelData.account)
+                            spacing: Kirigami.Units.smallSpacing
 
                             PlasmaComponents.Label {
-                                Layout.fillWidth: true
-                                text: root.russian ? "Баланс" : qsTr("Balance")
+                                text: credit.modelData.name
+                                textFormat: Text.PlainText
                             }
                             PlasmaComponents.Label {
-                                text: root.balanceText(modelData)
+                                text: credit.modelData.text
                                 textFormat: Text.PlainText
                                 font.weight: Font.DemiBold
                                 font.features: { "tnum": 1 }
+                                color: credit.stateText ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.textColor
+                            }
+
+                            HoverHandler { id: creditHover }
+                            PlasmaComponents.ToolTip {
+                                visible: creditHover.hovered && credit.stateText.length > 0
+                                text: credit.stateText
                             }
                         }
                     }
+                }
 
-                    PlasmaComponents.Label {
-                        visible: account.groups.length === 0 && account.credits.length === 0 && !account.stateText
-                        Layout.fillWidth: true
-                        Layout.leftMargin: root.inset
-                        Layout.rightMargin: root.inset
-                        text: root.russian ? "Нет данных о квотах" : qsTr("No quota data")
-                        wrapMode: Text.Wrap
-                    }
+                Item {
+                    visible: root.panel.credits.length === 0
+                    implicitHeight: Kirigami.Units.largeSpacing
                 }
             }
         }
