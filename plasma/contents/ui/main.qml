@@ -15,6 +15,7 @@ PlasmoidItem {
     property var accounts: []
     property var revealedEmails: []
     property string openLine: ""
+    property real openedAt: 0
     readonly property var panel: panelModel(accounts)
     property real now: Date.now() / 1000
     property string stateMessage: (root.russian ? "Загрузка квот…" : qsTr("Reading quota data…"))
@@ -271,6 +272,7 @@ PlasmoidItem {
     onExpandedChanged: {
         root.revealedEmails = []
         root.openLine = ""
+        root.openedAt = Date.now()
         if (root.expanded)
             quotaSource.connectSource(root.readCommand)
     }
@@ -330,12 +332,37 @@ PlasmoidItem {
     }
 
     fullRepresentation: ColumnLayout {
-        Layout.minimumWidth: Kirigami.Units.gridUnit * 18
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 24
-        Layout.preferredHeight: implicitHeight
+        id: popup
+        readonly property real ringSize: Math.round(Kirigami.Units.gridUnit * 1.4)
+        readonly property real countWidth: Kirigami.Units.gridUnit * 1.6
+        readonly property real chevronSize: Kirigami.Units.iconSizes.small * 0.75
+        readonly property real nameWidth: Math.min(Kirigami.Units.gridUnit * 9,
+            Math.ceil(titleMetrics.advanceWidth) + chevronSize + 2 * Kirigami.Units.smallSpacing)
+        readonly property int maxRings: root.panel.lines.reduce((most, line) => Math.max(most, line.pools.length), 1)
+        // Line margins + name column + rings + count column, as laid out in the rows below.
+        readonly property real fitWidth: Math.max(Kirigami.Units.gridUnit * 18, header.implicitWidth + 2 * root.inset,
+            2 * root.inset + nameWidth + 2 * Kirigami.Units.largeSpacing + countWidth
+                + maxRings * ringSize + (maxRings - 1) * Kirigami.Units.smallSpacing
+                + Kirigami.Units.smallSpacing) // slack: fractional pixels must not push the last ring to a new line
+        readonly property real fitHeight: Math.min(implicitHeight, Screen.desktopAvailableHeight * 0.8)
+        // Plasma restores the last popup size; pinning min = max makes the popup follow the content.
+        Layout.minimumWidth: fitWidth
+        Layout.preferredWidth: fitWidth
+        Layout.maximumWidth: fitWidth
+        Layout.minimumHeight: fitHeight
+        Layout.preferredHeight: fitHeight
+        Layout.maximumHeight: fitHeight
         spacing: 0
 
+        TextMetrics {
+            id: titleMetrics
+            font: Kirigami.Theme.defaultFont
+            text: root.panel.lines.map(line => root.lineTitle(line, true))
+                .reduce((longest, title) => title.length > longest.length ? title : longest, "")
+        }
+
         RowLayout {
+            id: header
             Layout.fillWidth: true
             Layout.leftMargin: root.inset
             Layout.rightMargin: root.inset
@@ -375,6 +402,9 @@ PlasmoidItem {
             contentWidth: availableWidth
             contentHeight: body.implicitHeight
             QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+            // Only a screen-capped popup scrolls; otherwise the bar would flash while a row expands.
+            QQC2.ScrollBar.vertical.policy: popup.implicitHeight > popup.fitHeight + 1
+                ? QQC2.ScrollBar.AsNeeded : QQC2.ScrollBar.AlwaysOff
 
             ColumnLayout {
                 id: body
@@ -414,7 +444,11 @@ PlasmoidItem {
                         QQC2.AbstractButton {
                             id: toggle
                             Layout.fillWidth: true
-                            implicitHeight: lineRow.implicitHeight + 2 * Kirigami.Units.smallSpacing
+                            // The style's default padding would eat the width the rings were measured for.
+                            leftPadding: 0
+                            rightPadding: 0
+                            topPadding: Kirigami.Units.smallSpacing
+                            bottomPadding: Kirigami.Units.smallSpacing
                             Accessible.name: root.lineTitle(line.modelData, false)
                             Accessible.role: Accessible.Button
                             onClicked: root.openLine = line.open ? "" : line.modelData.key
@@ -423,6 +457,7 @@ PlasmoidItem {
                                 radius: Kirigami.Units.cornerRadius
                                 color: Kirigami.Theme.highlightColor
                                 opacity: line.open ? 0.14 : toggle.hovered ? 0.07 : 0
+                                Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
                             }
 
                             contentItem: RowLayout {
@@ -431,16 +466,20 @@ PlasmoidItem {
 
                                 RowLayout {
                                     Layout.fillWidth: false
-                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 7
-                                    Layout.maximumWidth: Kirigami.Units.gridUnit * 7
+                                    Layout.preferredWidth: popup.nameWidth
+                                    Layout.maximumWidth: popup.nameWidth
                                     Layout.leftMargin: Kirigami.Units.smallSpacing
                                     spacing: Kirigami.Units.smallSpacing
 
                                     Kirigami.Icon {
-                                        source: line.open ? "go-down-symbolic" : "go-next-symbolic"
-                                        Layout.preferredWidth: Kirigami.Units.iconSizes.small * 0.75
-                                        Layout.preferredHeight: Kirigami.Units.iconSizes.small * 0.75
+                                        source: "go-next-symbolic"
+                                        Layout.preferredWidth: popup.chevronSize
+                                        Layout.preferredHeight: popup.chevronSize
                                         opacity: 0.6
+                                        rotation: line.open ? 90 : 0
+                                        Behavior on rotation {
+                                            NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutCubic }
+                                        }
                                     }
                                     PlasmaComponents.Label {
                                         id: lineName
@@ -465,13 +504,24 @@ PlasmoidItem {
                                         Item {
                                             id: ring
                                             required property var modelData
-                                            readonly property real size: Kirigami.Units.gridUnit * 1.4
+                                            readonly property real size: popup.ringSize
                                             readonly property real stroke: Math.max(2, Math.round(size / 10))
                                             readonly property bool blocked: modelData.blocker !== null
                                                 || (!modelData.readings.length && modelData.account.status !== "ok")
                                             readonly property color arcColor: blocked ? Kirigami.Theme.negativeTextColor
                                                 : modelData.arc <= 10 ? Kirigami.Theme.neutralTextColor
                                                 : Kirigami.Theme.highlightColor
+                                            // Rings sweep in when the popup opens; later data refreshes rebuild them in place.
+                                            property real shownArc: 0
+                                            readonly property real targetArc: blocked ? 100 : modelData.arc
+                                            Behavior on shownArc {
+                                                NumberAnimation { duration: Kirigami.Units.veryLongDuration; easing.type: Easing.OutCubic }
+                                            }
+                                            Component.onCompleted: {
+                                                if (Date.now() - root.openedAt > 1500)
+                                                    shownArc = targetArc
+                                                shownArc = Qt.binding(() => ring.targetArc)
+                                            }
                                             implicitWidth: size
                                             implicitHeight: size
                                             opacity: modelData.account.status === "stale" ? 0.5 : 1
@@ -499,7 +549,7 @@ PlasmoidItem {
                                                         centerX: ring.size / 2; centerY: ring.size / 2
                                                         radiusX: (ring.size - ring.stroke) / 2; radiusY: radiusX
                                                         startAngle: -90
-                                                        sweepAngle: ring.blocked ? 360 : 3.6 * ring.modelData.arc
+                                                        sweepAngle: 3.6 * ring.shownArc
                                                     }
                                                 }
                                             }
@@ -526,7 +576,7 @@ PlasmoidItem {
                                 }
 
                                 PlasmaComponents.Label {
-                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 1.6
+                                    Layout.preferredWidth: popup.countWidth
                                     Layout.rightMargin: Kirigami.Units.smallSpacing
                                     horizontalAlignment: Text.AlignRight
                                     text: line.modelData.pools.filter(pool => pool.readings.length && !pool.blocker).length
@@ -537,158 +587,169 @@ PlasmoidItem {
                             }
                         }
 
-                        ColumnLayout {
-                            visible: line.open
+                        Item {
+                            id: detailsClip
                             Layout.fillWidth: true
-                            Layout.leftMargin: Kirigami.Units.smallSpacing
-                            Layout.rightMargin: Kirigami.Units.smallSpacing
-                            Layout.bottomMargin: Kirigami.Units.largeSpacing
-                            spacing: Kirigami.Units.smallSpacing / 2
+                            Layout.preferredHeight: line.open ? details.implicitHeight + Kirigami.Units.largeSpacing : 0
+                            Behavior on Layout.preferredHeight {
+                                NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutCubic }
+                            }
+                            visible: Layout.preferredHeight > 0
+                            clip: true
 
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: Kirigami.Units.largeSpacing
-                                Item { Layout.preferredWidth: Kirigami.Units.gridUnit * 7 }
-                                Repeater {
-                                    model: line.modelData.periods
-                                    PlasmaComponents.Label {
-                                        required property var modelData
-                                        Layout.fillWidth: true
-                                        Layout.preferredWidth: 1
-                                        text: root.periodLabel(modelData, line.modelData.scope)
-                                        font: Kirigami.Theme.smallFont
-                                        opacity: 0.7
+                            ColumnLayout {
+                                id: details
+                                x: Kirigami.Units.smallSpacing
+                                width: parent.width - 2 * Kirigami.Units.smallSpacing
+                                opacity: line.open ? 1 : 0
+                                Behavior on opacity { NumberAnimation { duration: Kirigami.Units.longDuration } }
+                                spacing: Kirigami.Units.smallSpacing / 2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Kirigami.Units.largeSpacing
+                                    Item { Layout.preferredWidth: popup.nameWidth }
+                                    Repeater {
+                                        model: line.modelData.periods
+                                        PlasmaComponents.Label {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            Layout.preferredWidth: 1
+                                            text: root.periodLabel(modelData, line.modelData.scope)
+                                            font: Kirigami.Theme.smallFont
+                                            opacity: 0.7
+                                        }
                                     }
                                 }
-                            }
 
-                            Repeater {
-                                model: line.open ? line.modelData.pools : []
+                                Repeater {
+                                    model: detailsClip.visible ? line.modelData.pools : []
 
-                                ColumnLayout {
-                                    id: detail
-                                    required property int index
-                                    required property var modelData
-                                    readonly property string email: typeof modelData.account.email === "string"
-                                        ? modelData.account.email.trim() : ""
-                                    readonly property string emailKey: JSON.stringify([modelData.account.id, email])
-                                    readonly property bool emailRevealed: email.length > 0
-                                        && root.revealedEmails.indexOf(emailKey) >= 0
-                                    readonly property string stateText: root.accountState(modelData.account)
-                                    Layout.fillWidth: true
-                                    spacing: 0
-
-                                    RowLayout {
+                                    ColumnLayout {
+                                        id: detail
+                                        required property int index
+                                        required property var modelData
+                                        readonly property string email: typeof modelData.account.email === "string"
+                                            ? modelData.account.email.trim() : ""
+                                        readonly property string emailKey: JSON.stringify([modelData.account.id, email])
+                                        readonly property bool emailRevealed: email.length > 0
+                                            && root.revealedEmails.indexOf(emailKey) >= 0
+                                        readonly property string stateText: root.accountState(modelData.account)
                                         Layout.fillWidth: true
-                                        spacing: Kirigami.Units.largeSpacing
+                                        spacing: 0
 
-                                        // Matches the ring row: the number sits under the line name, cells under the rings.
                                         RowLayout {
-                                            readonly property real indent: Kirigami.Units.iconSizes.small * 0.75
-                                                + Kirigami.Units.smallSpacing
-                                            Layout.fillWidth: false
-                                            Layout.leftMargin: indent
-                                            Layout.preferredWidth: Kirigami.Units.gridUnit * 7 - indent
-                                            Layout.maximumWidth: Kirigami.Units.gridUnit * 7 - indent
-                                            spacing: Kirigami.Units.smallSpacing
+                                            Layout.fillWidth: true
+                                            spacing: Kirigami.Units.largeSpacing
 
-                                            // Same order as the rings above; the full name is in the tooltip.
-                                            PlasmaComponents.Label {
-                                                id: detailName
-                                                visible: line.modelData.pools.length > 1
-                                                text: "#" + (detail.index + 1)
-                                                font: Kirigami.Theme.smallFont
-                                                HoverHandler { id: nameHover }
-                                                PlasmaComponents.ToolTip {
-                                                    visible: nameHover.hovered && text.length > 0
-                                                    text: root.accountLabel(detail.modelData.account)
-                                                }
-                                            }
-
-                                            // A plain label, not a ToolButton: button padding pushed it off the row's text line.
-                                            PlasmaComponents.Label {
-                                                id: emailLabel
-                                                visible: detail.email.length > 0
-                                                Layout.fillWidth: true
-                                                Layout.minimumWidth: 0
-                                                text: detail.emailRevealed ? detail.email : root.maskedEmail(detail.email)
-                                                textFormat: Text.PlainText
-                                                font: Kirigami.Theme.smallFont
-                                                opacity: emailHover.hovered || activeFocus ? 1 : 0.7
-                                                elide: Text.ElideRight
-                                                activeFocusOnTab: true
-                                                readonly property string actionLabel: detail.emailRevealed
-                                                    ? (root.russian ? "Скрыть адрес почты" : qsTr("Hide email address"))
-                                                    : (root.russian ? "Показать адрес почты" : qsTr("Show email address"))
-                                                Accessible.role: Accessible.Button
-                                                Accessible.name: actionLabel + ": " + text
-                                                Accessible.onPressAction: root.toggleEmail(detail.emailKey)
-                                                Keys.onSpacePressed: root.toggleEmail(detail.emailKey)
-                                                Keys.onReturnPressed: root.toggleEmail(detail.emailKey)
-                                                TapHandler { onTapped: root.toggleEmail(detail.emailKey) }
-                                                HoverHandler { id: emailHover; cursorShape: Qt.PointingHandCursor }
-                                                PlasmaComponents.ToolTip {
-                                                    visible: emailHover.hovered
-                                                    text: detail.emailRevealed && emailLabel.truncated
-                                                        ? detail.email : emailLabel.actionLabel
-                                                }
-                                            }
-                                        }
-
-                                        Repeater {
-                                            model: line.modelData.periods
-
+                                            // Matches the ring row: the number sits under the line name, cells under the rings.
                                             RowLayout {
-                                                id: cell
-                                                required property var modelData
-                                                readonly property var reading: detail.modelData.readings.find(reading =>
-                                                    reading.window.duration_mins === modelData.duration_mins) || null
-                                                Layout.fillWidth: true
-                                                Layout.preferredWidth: 1
-                                                Layout.minimumWidth: 0
+                                                readonly property real indent: Kirigami.Units.iconSizes.small * 0.75
+                                                    + Kirigami.Units.smallSpacing
+                                                Layout.fillWidth: false
+                                                Layout.leftMargin: indent
+                                                Layout.preferredWidth: popup.nameWidth - indent
+                                                Layout.maximumWidth: popup.nameWidth - indent
                                                 spacing: Kirigami.Units.smallSpacing
 
+                                                // Same order as the rings above; the full name is in the tooltip.
                                                 PlasmaComponents.Label {
-                                                    // Fixed width so reset times start at one x for 0%…100%.
-                                                    Layout.preferredWidth: Math.max(implicitWidth, percentProbe.implicitWidth)
-                                                    text: cell.reading ? Math.round(cell.reading.remaining) + "%" : "—"
-                                                    // One font size across the row keeps every label on the same text line.
+                                                    id: detailName
+                                                    visible: line.modelData.pools.length > 1
+                                                    text: "#" + (detail.index + 1)
                                                     font: Kirigami.Theme.smallFont
-                                                    // font.weight next to font: is a QML error; set it once the font is copied.
-                                                    Component.onCompleted: font.weight = Font.DemiBold
-                                                    color: cell.reading ? root.remainingColor(cell.reading.remaining)
-                                                        : Kirigami.Theme.disabledTextColor
-                                                }
-                                                PlasmaComponents.Label {
-                                                    Layout.fillWidth: true
-                                                    Layout.minimumWidth: 0
-                                                    text: cell.reading ? root.resetText(cell.reading.window) : ""
-                                                    font: Kirigami.Theme.smallFont
-                                                    opacity: 0.7
-                                                    elide: Text.ElideRight
+                                                    HoverHandler { id: nameHover }
+                                                    PlasmaComponents.ToolTip {
+                                                        visible: nameHover.hovered && text.length > 0
+                                                        text: root.accountLabel(detail.modelData.account)
+                                                    }
                                                 }
 
-                                                HoverHandler { id: cellHover }
-                                                PlasmaComponents.ToolTip {
-                                                    visible: cellHover.hovered && text.length > 0
-                                                    text: cell.reading ? root.resetTooltip(cell.reading.window) : ""
+                                                // A plain label, not a ToolButton: button padding pushed it off the row's text line.
+                                                PlasmaComponents.Label {
+                                                    id: emailLabel
+                                                    visible: detail.email.length > 0
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    text: detail.emailRevealed ? detail.email : root.maskedEmail(detail.email)
+                                                    textFormat: Text.PlainText
+                                                    font: Kirigami.Theme.smallFont
+                                                    opacity: emailHover.hovered || activeFocus ? 1 : 0.7
+                                                    elide: Text.ElideRight
+                                                    activeFocusOnTab: true
+                                                    readonly property string actionLabel: detail.emailRevealed
+                                                        ? (root.russian ? "Скрыть адрес почты" : qsTr("Hide email address"))
+                                                        : (root.russian ? "Показать адрес почты" : qsTr("Show email address"))
+                                                    Accessible.role: Accessible.Button
+                                                    Accessible.name: actionLabel + ": " + text
+                                                    Accessible.onPressAction: root.toggleEmail(detail.emailKey)
+                                                    Keys.onSpacePressed: root.toggleEmail(detail.emailKey)
+                                                    Keys.onReturnPressed: root.toggleEmail(detail.emailKey)
+                                                    TapHandler { onTapped: root.toggleEmail(detail.emailKey) }
+                                                    HoverHandler { id: emailHover; cursorShape: Qt.PointingHandCursor }
+                                                    PlasmaComponents.ToolTip {
+                                                        visible: emailHover.hovered
+                                                        text: detail.emailRevealed && emailLabel.truncated
+                                                            ? detail.email : emailLabel.actionLabel
+                                                    }
+                                                }
+                                            }
+
+                                            Repeater {
+                                                model: line.modelData.periods
+
+                                                RowLayout {
+                                                    id: cell
+                                                    required property var modelData
+                                                    readonly property var reading: detail.modelData.readings.find(reading =>
+                                                        reading.window.duration_mins === modelData.duration_mins) || null
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredWidth: 1
+                                                    Layout.minimumWidth: 0
+                                                    spacing: Kirigami.Units.smallSpacing
+
+                                                    PlasmaComponents.Label {
+                                                        // Fixed width so reset times start at one x for 0%…100%.
+                                                        Layout.preferredWidth: Math.max(implicitWidth, percentProbe.implicitWidth)
+                                                        text: cell.reading ? Math.round(cell.reading.remaining) + "%" : "—"
+                                                        // One font size across the row keeps every label on the same text line.
+                                                        font: Kirigami.Theme.smallFont
+                                                        // font.weight next to font: is a QML error; set it once the font is copied.
+                                                        Component.onCompleted: font.weight = Font.DemiBold
+                                                        color: cell.reading ? root.remainingColor(cell.reading.remaining)
+                                                            : Kirigami.Theme.disabledTextColor
+                                                    }
+                                                    PlasmaComponents.Label {
+                                                        Layout.fillWidth: true
+                                                        Layout.minimumWidth: 0
+                                                        text: cell.reading ? root.resetText(cell.reading.window) : ""
+                                                        font: Kirigami.Theme.smallFont
+                                                        opacity: 0.7
+                                                        elide: Text.ElideRight
+                                                    }
+
+                                                    HoverHandler { id: cellHover }
+                                                    PlasmaComponents.ToolTip {
+                                                        visible: cellHover.hovered && text.length > 0
+                                                        text: cell.reading ? root.resetTooltip(cell.reading.window) : ""
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
 
-                                    PlasmaComponents.Label {
-                                        visible: detail.stateText.length > 0
-                                        Layout.fillWidth: true
-                                        readonly property string more: root.accountDetail(detail.modelData.account)
-                                        text: detail.stateText + (more ? " · " + more : "")
-                                        textFormat: Text.PlainText
-                                        font: Kirigami.Theme.smallFont
-                                        color: detail.modelData.account.status === "stale"
-                                            ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.negativeTextColor
-                                        wrapMode: Text.Wrap
-                                        maximumLineCount: 2
-                                        elide: Text.ElideRight
+                                        PlasmaComponents.Label {
+                                            visible: detail.stateText.length > 0
+                                            Layout.fillWidth: true
+                                            readonly property string more: root.accountDetail(detail.modelData.account)
+                                            text: detail.stateText + (more ? " · " + more : "")
+                                            textFormat: Text.PlainText
+                                            font: Kirigami.Theme.smallFont
+                                            color: detail.modelData.account.status === "stale"
+                                                ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.negativeTextColor
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 2
+                                            elide: Text.ElideRight
+                                        }
                                     }
                                 }
                             }
