@@ -70,6 +70,9 @@ systemctl --user enable --now ai-usage.service
 
 The old config and state tree were copied, never moved. If the old collector
 requires quota hooks, restore its registrations from the cleanup backups.
+For live quotas during rollback, use the previous panel integration. The Plasma
+widget reads the AgentDeck daemon's snapshot and marks cached data as stale when
+it stops being refreshed.
 
 ## 5. OWNER retirement (after at least one week)
 

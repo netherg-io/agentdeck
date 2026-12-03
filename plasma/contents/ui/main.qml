@@ -23,12 +23,13 @@ PlasmoidItem {
     // shortcut: default staleness interval, use the configured interval when snapshots expose it.
     readonly property bool snapshotStale: now - snapshotUpdatedAt > 900
     property string stateMessage: (root.russian ? "Загрузка квот…" : qsTr("Reading quota data…"))
-    property var panelPreferences: ({ order: [], hidden: [] })
+    property var panelPreferences: null
     readonly property string preferenceSeparator: "\n=== agentdeck panel preferences ===\n"
     readonly property string readCommand: "sh -c 'cat -- \"${AGENTDECK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agentdeck}/usage/state.json\" || exit;"
         + " printf \"\\n=== agentdeck panel preferences ===\\n\";"
-        + " cat -- \"${AGENTDECK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agentdeck}/ai-usage-visibility.json\""
-        + " 2>/dev/null || printf \"{}\"'"
+        + " prefs=\"${AGENTDECK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agentdeck}/ai-usage-visibility.json\";"
+        + " if [ -x \"${prefs%/*}\" ] && [ ! -e \"$prefs\" ] && [ ! -L \"$prefs\" ]; then printf \"{}\";"
+        + " else cat -- \"$prefs\" 2>/dev/null || printf \"null\"; fi'"
     readonly property var providerLabels: ({
         codex: "Codex", claude: "Claude", antigravity: "Antigravity", "opencode-go": "OpenCode Go",
         openrouter: "OpenRouter", vercel: "Vercel"
@@ -362,17 +363,20 @@ PlasmoidItem {
                         }
                     }
                 } catch (error) {
-                    // AgentDeck may be writing new settings; keep the last good preferences.
+                    // Keep the last good preferences if a refresh fails.
                 }
+                if (!root.panelPreferences && snapshot.accounts.length)
+                    throw new Error("panel preferences unavailable")
                 root.updateClock()
                 root.snapshotUpdatedAt = Number.isFinite(snapshot.updated_at) ? snapshot.updated_at : 0
-                const rows = root.panelRows(snapshot.accounts, root.panelPreferences)
+                const rows = snapshot.accounts.length ? root.panelRows(snapshot.accounts, root.panelPreferences) : []
                 if (JSON.stringify(rows) !== JSON.stringify(root.accounts)) {
                     root.quotaNow = root.now
                     root.accounts = rows
                 }
                 root.stateMessage = root.accounts.length ? "" : (root.russian ? "Нет аккаунтов с данными о квотах" : qsTr("No accounts with quota data"))
             } catch (error) {
+                root.accounts = []
                 root.stateMessage = (root.russian ? "Квоты недоступны" : qsTr("Quota data unavailable"))
             }
         }
