@@ -333,7 +333,7 @@ PlasmoidItem {
 
     fullRepresentation: ColumnLayout {
         id: popup
-        readonly property real ringSize: Math.round(Kirigami.Units.gridUnit * 1.4)
+        readonly property real ringSize: Math.round(Kirigami.Units.gridUnit * 1.55)
         readonly property real countWidth: Kirigami.Units.gridUnit * 1.6
         readonly property real chevronSize: Kirigami.Units.iconSizes.small * 0.75
         readonly property real nameWidth: Math.min(Kirigami.Units.gridUnit * 9,
@@ -353,6 +353,27 @@ PlasmoidItem {
         Layout.preferredHeight: fitHeight
         Layout.maximumHeight: fitHeight
         spacing: 0
+
+        // One font size for every ring, small enough for the widest text ("100" or a reset like "59м")
+        // to fit a chord of the inner circle; per-ring fitting made "100" smaller than "39".
+        readonly property real ringStroke: Math.max(2, Math.round(ringSize / 12))
+        readonly property real ringTextWidth: (ringSize - 2 * ringStroke) * 0.78
+        readonly property int ringFontSize: Math.max(6, Math.floor(ringFontBase
+            * Math.min(1, ringTextWidth / Math.max(1, wideNumber.advanceWidth, wideTime.advanceWidth))))
+        readonly property int ringFontBase: Math.round(ringSize * 0.4)
+
+        TextMetrics {
+            id: wideNumber
+            text: "100"
+            font.pixelSize: popup.ringFontBase
+            font.weight: Font.DemiBold
+        }
+        TextMetrics {
+            id: wideTime
+            text: root.russian ? "59м" : "59m"
+            font.pixelSize: popup.ringFontBase
+            font.weight: Font.DemiBold
+        }
 
         TextMetrics {
             id: titleMetrics
@@ -505,7 +526,7 @@ PlasmoidItem {
                                             id: ring
                                             required property var modelData
                                             readonly property real size: popup.ringSize
-                                            readonly property real stroke: Math.max(2, Math.round(size / 10))
+                                            readonly property real stroke: popup.ringStroke
                                             readonly property bool blocked: modelData.blocker !== null
                                                 || (!modelData.readings.length && modelData.account.status !== "ok")
                                             readonly property color arcColor: blocked ? Kirigami.Theme.negativeTextColor
@@ -555,14 +576,11 @@ PlasmoidItem {
                                             }
 
                                             PlasmaComponents.Label {
-                                                anchors.centerIn: parent
-                                                // Shrink to a chord of the inner circle so "100" clears the curve with any font.
-                                                width: (ring.size - 2 * ring.stroke) * 0.78
+                                                anchors.fill: parent
                                                 horizontalAlignment: Text.AlignHCenter
-                                                fontSizeMode: Text.HorizontalFit
-                                                minimumPixelSize: 6
+                                                verticalAlignment: Text.AlignVCenter
                                                 text: root.ringText(ring.modelData)
-                                                font.pixelSize: Math.round(ring.size * 0.38)
+                                                font.pixelSize: popup.ringFontSize
                                                 font.weight: Font.DemiBold
                                                 font.features: { "tnum": 1 }
                                                 color: ring.blocked ? Kirigami.Theme.negativeTextColor
