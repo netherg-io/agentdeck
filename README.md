@@ -48,6 +48,7 @@ from `ai-usage-visibility.json`, and masks account emails until clicked.
 
 Then add **AI Usage** to a panel. To update an installed widget, use `--upgrade`
 and restart the shell with `systemctl --user restart plasma-plasmashell`.
+If your Plasma session starts without systemd, log out and back in.
 
 ### After upgrading the binary
 

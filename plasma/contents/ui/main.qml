@@ -18,6 +18,9 @@ PlasmoidItem {
     property real openedAt: 0
     readonly property var panel: panelModel(accounts)
     property real now: Date.now() / 1000
+    property real snapshotUpdatedAt: 0
+    // shortcut: default staleness interval, use the configured interval when snapshots expose it.
+    readonly property bool snapshotStale: now - snapshotUpdatedAt > 900
     property string stateMessage: (root.russian ? "Загрузка квот…" : qsTr("Reading quota data…"))
     property var panelPreferences: ({ order: [], hidden: [] })
     readonly property string preferenceSeparator: "\n=== agentdeck panel preferences ===\n"
@@ -32,6 +35,28 @@ PlasmoidItem {
     // Short names keep "provider · scope" rows narrow enough for eight rings.
     readonly property var lineLabels: ({ antigravity: "AGY" })
     toolTipMainText: (root.russian ? "Квоты ИИ" : qsTr("AI Usage"))
+
+    component PlainToolTip: PlasmaComponents.ToolTip {
+        id: tip
+        contentItem: Item {
+            readonly property real maxTextWidth: Kirigami.Units.gridUnit * 14
+            implicitWidth: Math.min(label.contentWidth, maxTextWidth)
+            implicitHeight: label.implicitHeight
+            PlasmaComponents.Label {
+                id: label
+                text: tip.text
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                font: tip.font
+                Kirigami.Theme.colorSet: Kirigami.Theme.Tooltip
+                Kirigami.Theme.inherit: false
+                onLineLaidOut: line => {
+                    if (line.implicitWidth > parent.maxTextWidth)
+                        line.width = parent.maxTextWidth
+                }
+            }
+        }
+    }
 
     function panelRows(accounts, prefs) {
         const groups = []
@@ -115,10 +140,14 @@ PlasmoidItem {
         return Math.max(0, Math.min(100, window.remaining_percent))
     }
 
+    function samePeriod(a, b) {
+        return a.key === b.key && a.duration_mins === b.duration_mins
+    }
+
     // One ring per account and quota scope: the arc is the 5-hour window, the number is the
     // tightest longer window. Any exhausted window blocks the account until the latest of them resets.
     function quotaPool(account, windows) {
-        const fresh = account.status === "ok"
+        const fresh = account.status === "ok" && !root.snapshotStale
         const readings = windows.map(window => ({ window: window, remaining: effectiveRemaining(window, fresh) }))
         const tightest = list => list.reduce((a, b) => b.remaining < a.remaining ? b : a, list[0])
         const short = readings.find(reading => reading.window.duration_mins === 300)
@@ -155,7 +184,7 @@ PlasmoidItem {
                 }
                 line.pools.push(quotaPool(account, group.windows))
                 for (const window of group.windows)
-                    if (!line.periods.some(period => period.duration_mins === window.duration_mins))
+                    if (!line.periods.some(period => samePeriod(period, window)))
                         line.periods.push(window)
             }
         }
@@ -252,9 +281,18 @@ PlasmoidItem {
         return balance.currency === "USD" ? (russian ? text + " $" : "$" + text) : text + " " + balance.currency
     }
 
+    function isStale(account) {
+        return account.status === "stale"
+            || (root.snapshotStale && (account.status === "ok" || account.status === "depleted"))
+    }
+
     function accountState(account) {
-        if (account.status === "stale")
+        if (isStale(account))
             return russian ? "Данные устарели" : qsTr("Data is stale")
+        if (account.status === "waiting")
+            return russian ? "Ожидание данных" : qsTr("Waiting for data")
+        if (account.status === "depleted")
+            return russian ? "Баланс исчерпан" : qsTr("Balance depleted")
         if (account.status !== "ok")
             return russian ? "Ошибка обновления" : qsTr("Update failed")
         return ""
@@ -315,6 +353,7 @@ PlasmoidItem {
                     // AgentDeck may be writing new settings; keep the last good preferences.
                 }
                 root.now = Date.now() / 1000
+                root.snapshotUpdatedAt = Number.isFinite(snapshot.updated_at) ? snapshot.updated_at : 0
                 root.accounts = root.panelRows(snapshot.accounts, root.panelPreferences)
                 root.stateMessage = root.accounts.length ? "" : (root.russian ? "Нет аккаунтов с данными о квотах" : qsTr("No accounts with quota data"))
             } catch (error) {
@@ -394,12 +433,17 @@ PlasmoidItem {
                 level: 3
                 font.weight: Font.DemiBold
                 text: root.toolTipMainText
-                Layout.fillWidth: true
+                Layout.minimumWidth: implicitWidth
             }
 
             PlasmaComponents.Label {
                 visible: root.panel.lines.length > 0
-                text: root.russian ? "дуга — 5 ч · число — неделя" : qsTr("arc: 5 h · number: week")
+                text: root.russian ? "дуга — 5 ч · число — мин. (нед./мес.)"
+                    : qsTr("arc: 5 h · number: lowest of week/month")
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                horizontalAlignment: Text.AlignRight
+                wrapMode: Text.Wrap
                 font: Kirigami.Theme.smallFont
                 opacity: 0.7
             }
@@ -536,16 +580,17 @@ PlasmoidItem {
                                             property real shownArc: 0
                                             readonly property real targetArc: blocked ? 100 : modelData.arc
                                             Behavior on shownArc {
+                                                id: sweep
+                                                enabled: false
                                                 NumberAnimation { duration: Kirigami.Units.veryLongDuration; easing.type: Easing.OutCubic }
                                             }
                                             Component.onCompleted: {
-                                                if (Date.now() - root.openedAt > 1500)
-                                                    shownArc = targetArc
+                                                sweep.enabled = Date.now() - root.openedAt <= 1500
                                                 shownArc = Qt.binding(() => ring.targetArc)
                                             }
                                             implicitWidth: size
                                             implicitHeight: size
-                                            opacity: modelData.account.status === "stale" ? 0.5 : 1
+                                            opacity: root.isStale(modelData.account) ? 0.5 : 1
 
                                             Shape {
                                                 anchors.fill: parent
@@ -590,7 +635,7 @@ PlasmoidItem {
                                             Accessible.role: Accessible.StaticText
                                             Accessible.name: root.poolTooltip(ring.modelData, line.modelData.scope)
                                             HoverHandler { id: ringHover }
-                                            PlasmaComponents.ToolTip {
+                                            PlainToolTip {
                                                 visible: ringHover.hovered
                                                 text: ring.Accessible.name
                                             }
@@ -643,6 +688,7 @@ PlasmoidItem {
                                             Layout.fillWidth: true
                                             Layout.preferredWidth: 1
                                             text: root.periodLabel(modelData, line.modelData.scope)
+                                            textFormat: Text.PlainText
                                             font: Kirigami.Theme.smallFont
                                             opacity: 0.7
                                         }
@@ -686,7 +732,7 @@ PlasmoidItem {
                                                     text: "#" + (detail.index + 1)
                                                     font: Kirigami.Theme.smallFont
                                                     HoverHandler { id: nameHover }
-                                                    PlasmaComponents.ToolTip {
+                                                    PlainToolTip {
                                                         visible: nameHover.hovered && text.length > 0
                                                         text: root.accountLabel(detail.modelData.account)
                                                     }
@@ -714,7 +760,7 @@ PlasmoidItem {
                                                     Keys.onReturnPressed: root.toggleEmail(detail.emailKey)
                                                     TapHandler { onTapped: root.toggleEmail(detail.emailKey) }
                                                     HoverHandler { id: emailHover; cursorShape: Qt.PointingHandCursor }
-                                                    PlasmaComponents.ToolTip {
+                                                    PlainToolTip {
                                                         visible: emailHover.hovered
                                                         text: detail.emailRevealed && emailLabel.truncated
                                                             ? detail.email : emailLabel.actionLabel
@@ -729,7 +775,7 @@ PlasmoidItem {
                                                     id: cell
                                                     required property var modelData
                                                     readonly property var reading: detail.modelData.readings.find(reading =>
-                                                        reading.window.duration_mins === modelData.duration_mins) || null
+                                                        root.samePeriod(reading.window, modelData)) || null
                                                     Layout.fillWidth: true
                                                     Layout.preferredWidth: 1
                                                     Layout.minimumWidth: 0
@@ -771,7 +817,7 @@ PlasmoidItem {
                                             text: detail.stateText + (more ? " · " + more : "")
                                             textFormat: Text.PlainText
                                             font: Kirigami.Theme.smallFont
-                                            color: detail.modelData.account.status === "stale"
+                                            color: root.isStale(detail.modelData.account)
                                                 ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.negativeTextColor
                                             wrapMode: Text.Wrap
                                             maximumLineCount: 2
