@@ -172,7 +172,7 @@ PlasmoidItem {
             const owned = balances(account)
             for (const balance of owned)
                 credits.push({ account: account, text: balanceText(balance),
-                    name: account.providerSize > 1 ? (account.name || account.provider)
+                    name: account.providerSize > 1 ? accountLabel(account)
                         : providerLabels[account.provider] || account.provider })
             const groups = quotaGroups(account)
             // An account that failed before reporting anything still needs a visible ring.
@@ -214,7 +214,9 @@ PlasmoidItem {
         const label = providerLabels[account.provider] || account.provider
         if (account.providerSize === 1 && name.toLowerCase() === label.toLowerCase())
             return ""
-        return email && name.toLowerCase().includes(email.toLowerCase()) ? label : name
+        if (email && name.toLowerCase().includes(email.toLowerCase()))
+            return label
+        return name.includes("@") ? maskedEmail(name) : name
     }
 
     function ringText(pool) {
@@ -453,19 +455,28 @@ PlasmoidItem {
                 level: 3
                 font.weight: Font.DemiBold
                 text: root.toolTipMainText
-                Layout.minimumWidth: implicitWidth
+                Layout.fillWidth: true
             }
 
-            PlasmaComponents.Label {
+            Kirigami.Icon {
+                id: quotaHelpIcon
                 visible: root.panel.lines.length > 0
-                text: root.russian ? "дуга — 5 ч · число — мин. (нед./мес.)"
-                    : qsTr("arc: 5 h · number: lowest of week/month")
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                horizontalAlignment: Text.AlignRight
-                wrapMode: Text.Wrap
-                font: Kirigami.Theme.smallFont
-                opacity: 0.7
+                source: "question-symbolic"
+                fallback: "help-contextual-symbolic"
+                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                opacity: quotaHelpHover.hovered || activeFocus ? 1 : 0.6
+                activeFocusOnTab: true
+                Accessible.role: Accessible.StaticText
+                Accessible.name: quotaHelp.text
+
+                HoverHandler { id: quotaHelpHover }
+                PlainToolTip {
+                    id: quotaHelp
+                    visible: quotaHelpHover.hovered || quotaHelpIcon.activeFocus
+                    text: root.russian ? "Дуга — 5 ч. Число — меньший остаток за неделю или месяц."
+                        : qsTr("Arc: 5 h. Number: lowest remaining weekly or monthly quota.")
+                }
             }
         }
 
