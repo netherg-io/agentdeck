@@ -18,6 +18,7 @@ PlasmoidItem {
     property real openedAt: 0
     readonly property var panel: panelModel(accounts)
     property real now: Date.now() / 1000
+    property real quotaNow: Date.now() / 1000
     property real snapshotUpdatedAt: 0
     // shortcut: default staleness interval, use the configured interval when snapshots expose it.
     readonly property bool snapshotStale: now - snapshotUpdatedAt > 900
@@ -135,7 +136,7 @@ PlasmoidItem {
 
     // A passed reset on fresh data means the window has restarted; stale data may predate a moved reset.
     function effectiveRemaining(window, fresh) {
-        if (fresh && window.resets_at && window.resets_at <= root.now)
+        if (fresh && window.resets_at && window.resets_at <= root.quotaNow)
             return 100
         return Math.max(0, Math.min(100, window.remaining_percent))
     }
@@ -165,6 +166,7 @@ PlasmoidItem {
     function panelModel(rows) {
         const lines = []
         const credits = []
+        let nextReset = Infinity
         for (const account of rows) {
             const owned = balances(account)
             for (const balance of owned)
@@ -183,14 +185,17 @@ PlasmoidItem {
                     lines.push(line)
                 }
                 line.pools.push(quotaPool(account, group.windows))
-                for (const window of group.windows)
+                for (const window of group.windows) {
                     if (!line.periods.some(period => samePeriod(period, window)))
                         line.periods.push(window)
+                    if (account.status === "ok" && window.resets_at > root.quotaNow)
+                        nextReset = Math.min(nextReset, window.resets_at)
+                }
             }
         }
         for (const line of lines)
             line.periods.sort((a, b) => (a.duration_mins || Infinity) - (b.duration_mins || Infinity))
-        return { lines: lines, credits: credits }
+        return { lines: lines, credits: credits, nextReset: nextReset }
     }
 
     function scopeLabel(scope) {
@@ -307,6 +312,13 @@ PlasmoidItem {
             + (russian ? " назад" : qsTr(" ago"))
     }
 
+    function updateClock() {
+        root.now = Date.now() / 1000
+        // Countdown labels follow now; the ring model only needs the clock at a reset boundary.
+        if (root.now >= root.panel.nextReset || root.now < root.quotaNow)
+            root.quotaNow = root.now
+    }
+
     onExpandedChanged: {
         root.revealedEmails = []
         root.openLine = ""
@@ -321,7 +333,7 @@ PlasmoidItem {
         repeat: true
         triggeredOnStart: true
         onTriggered: {
-            root.now = Date.now() / 1000
+            root.updateClock()
             quotaSource.connectSource(root.readCommand)
         }
     }
@@ -352,9 +364,13 @@ PlasmoidItem {
                 } catch (error) {
                     // AgentDeck may be writing new settings; keep the last good preferences.
                 }
-                root.now = Date.now() / 1000
+                root.updateClock()
                 root.snapshotUpdatedAt = Number.isFinite(snapshot.updated_at) ? snapshot.updated_at : 0
-                root.accounts = root.panelRows(snapshot.accounts, root.panelPreferences)
+                const rows = root.panelRows(snapshot.accounts, root.panelPreferences)
+                if (JSON.stringify(rows) !== JSON.stringify(root.accounts)) {
+                    root.quotaNow = root.now
+                    root.accounts = rows
+                }
                 root.stateMessage = root.accounts.length ? "" : (root.russian ? "Нет аккаунтов с данными о квотах" : qsTr("No accounts with quota data"))
             } catch (error) {
                 root.stateMessage = (root.russian ? "Квоты недоступны" : qsTr("Quota data unavailable"))
