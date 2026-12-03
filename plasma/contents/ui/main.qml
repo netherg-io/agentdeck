@@ -526,9 +526,13 @@ PlasmoidItem {
                                             implicitHeight: size
                                             opacity: modelData.account.status === "stale" ? 0.5 : 1
 
+                                            // GeometryRenderer re-tessellates a changing arc cheaply; CurveRenderer
+                                            // redid costly CPU preprocessing on every animation frame. MSAA keeps edges smooth.
                                             Shape {
                                                 anchors.fill: parent
-                                                preferredRendererType: Shape.CurveRenderer
+                                                preferredRendererType: Shape.GeometryRenderer
+                                                layer.enabled: true
+                                                layer.samples: 4
 
                                                 ShapePath {
                                                     strokeColor: Qt.alpha(Kirigami.Theme.textColor, 0.15)
@@ -590,12 +594,10 @@ PlasmoidItem {
                         Item {
                             id: detailsClip
                             Layout.fillWidth: true
-                            Layout.preferredHeight: line.open ? details.implicitHeight + Kirigami.Units.largeSpacing : 0
-                            Behavior on Layout.preferredHeight {
-                                NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.InOutCubic }
-                            }
-                            visible: Layout.preferredHeight > 0
-                            clip: true
+                            // Height changes at once: animating it resized the popup window every frame.
+                            // Only opacity and offset animate, which costs no relayout.
+                            Layout.preferredHeight: details.implicitHeight + Kirigami.Units.largeSpacing
+                            visible: line.open
 
                             ColumnLayout {
                                 id: details
@@ -603,6 +605,12 @@ PlasmoidItem {
                                 width: parent.width - 2 * Kirigami.Units.smallSpacing
                                 opacity: line.open ? 1 : 0
                                 Behavior on opacity { NumberAnimation { duration: Kirigami.Units.longDuration } }
+                                transform: Translate {
+                                    y: line.open ? 0 : -Kirigami.Units.largeSpacing
+                                    Behavior on y {
+                                        NumberAnimation { duration: Kirigami.Units.longDuration; easing.type: Easing.OutCubic }
+                                    }
+                                }
                                 spacing: Kirigami.Units.smallSpacing / 2
 
                                 RowLayout {
@@ -623,7 +631,7 @@ PlasmoidItem {
                                 }
 
                                 Repeater {
-                                    model: detailsClip.visible ? line.modelData.pools : []
+                                    model: line.open ? line.modelData.pools : []
 
                                     ColumnLayout {
                                         id: detail
