@@ -526,13 +526,9 @@ PlasmoidItem {
                                             implicitHeight: size
                                             opacity: modelData.account.status === "stale" ? 0.5 : 1
 
-                                            // GeometryRenderer re-tessellates a changing arc cheaply; CurveRenderer
-                                            // redid costly CPU preprocessing on every animation frame. MSAA keeps edges smooth.
                                             Shape {
                                                 anchors.fill: parent
-                                                preferredRendererType: Shape.GeometryRenderer
-                                                layer.enabled: true
-                                                layer.samples: 4
+                                                preferredRendererType: Shape.CurveRenderer
 
                                                 ShapePath {
                                                     strokeColor: Qt.alpha(Kirigami.Theme.textColor, 0.15)
@@ -560,6 +556,11 @@ PlasmoidItem {
 
                                             PlasmaComponents.Label {
                                                 anchors.centerIn: parent
+                                                // Shrink to a chord of the inner circle so "100" clears the curve with any font.
+                                                width: (ring.size - 2 * ring.stroke) * 0.78
+                                                horizontalAlignment: Text.AlignHCenter
+                                                fontSizeMode: Text.HorizontalFit
+                                                minimumPixelSize: 6
                                                 text: root.ringText(ring.modelData)
                                                 font.pixelSize: Math.round(ring.size * 0.38)
                                                 font.weight: Font.DemiBold
