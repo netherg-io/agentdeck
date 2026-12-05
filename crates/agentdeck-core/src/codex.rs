@@ -4,7 +4,7 @@
 //! The primary instance owns the main home (`~/.codex`); every other Codex
 //! instance home is a shadow home holding absolute symlinks into the main
 //! home for every main entry except private and shadow-local names. Private
-//! files (`auth.json`, its locks, `models_cache.json`) are never linked or
+//! files (`auth.json`, `auth.lock`, `models_cache*.json`) are never linked or
 //! created by us; the login flow creates them. `.hook-trust` records are
 //! keyed per home, so a real shadow copy is merged (never overwritten) before
 //! it is backed up and replaced with a link.
@@ -32,27 +32,38 @@ const SHARED_DIRS: [&str; 11] = [
     "mcp-oauth-locks",
     "thread-writer-locks",
 ];
-/// Never linked from the shared home; login creates them.
-/// T3 lists only `auth.json` and `models_cache.json`; the lock files Codex
-/// creates beside the login are per-account too.
-const PRIVATE: [&str; 4] = [
-    "auth.json",
-    "auth.lock",
-    "auth.json.lock",
-    "models_cache.json",
-];
+/// Never linked from the shared home (T3 `PRIVATE_ENTRY_NAMES`). Anything
+/// else in the main home is linked, `auth.json.lock` included: it is an empty
+/// flock target, and T3 refuses to start an instance where it is a real file.
+const PRIVATE: [&str; 3] = ["auth.json", "auth.lock", "models_cache.json"];
+/// The only private entry whose symlink shares credentials; T3 rejects it.
+/// Other private symlinks T3 silently removes on every start.
+const AUTH: &str = "auth.json";
+/// Shared login flock target (linked, unlike `auth.lock`).
+const AUTH_LOCK_LINKED: &str = "auth.json.lock";
 /// Kept per shadow home, never fanned out.
 const SHADOW_LOCAL: [&str; 4] = ["log", "memories", "tmp", ".DS_Store"];
 /// Real entries T3 removes recursively, then links (disposable lock state).
 const REPLACEABLE: [&str; 2] = ["mcp-oauth-locks", ".sqlite-maintenance.lock"];
 /// Shared only when no writer holds it; otherwise left real (deferred).
 const WRITER_LOCKS: &str = "thread-writer-locks";
-const ACTIVE_LOCK: &str = "active.lock";
+/// Idle coordination state inside the writer lock dir (not a held lock).
+const COORDINATION_LOCK: &str = ".coordination.lock";
 /// Merged record-by-record, never overwritten on conflict.
 const HOOK_TRUST: &str = ".hook-trust";
 
+/// T3 `isPrivateEntryName`: the fixed names plus partitioned model caches
+/// (`models_cache.<partition>.json`, no further dots).
+fn is_private(name: &str) -> bool {
+    PRIVATE.contains(&name)
+        || name
+            .strip_prefix("models_cache.")
+            .and_then(|r| r.strip_suffix(".json"))
+            .is_some_and(|p| !p.is_empty() && !p.contains('.'))
+}
+
 fn is_excluded(name: &str) -> bool {
-    PRIVATE.contains(&name) || SHADOW_LOCAL.contains(&name)
+    is_private(name) || SHADOW_LOCAL.contains(&name)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,10 +85,11 @@ pub enum Drift {
     ExtraEntry {
         path: PathBuf,
     },
-    /// Shadow private file (`auth.json`, its locks, `models_cache.json`)
-    /// that is a symlink: it would share the account's credentials/cache with
-    /// another home. Never repaired by copying; the link is removed and the
-    /// user logs in again for that account.
+    /// Shadow private file that is a symlink. For `auth.json` it shares the
+    /// account's credentials with another home: never repaired by copying,
+    /// the link is removed and the user logs in again. Any other private link
+    /// (`auth.lock`, model caches) holds no credentials and T3 removes it on
+    /// start; sync removes it too.
     PrivateLink {
         path: PathBuf,
         actual: Option<PathBuf>,
@@ -126,6 +138,14 @@ impl Drift {
             Drift::ExtraEntry { path } => {
                 format!("shadow-only {} (left alone)", path.display())
             }
+            Drift::PrivateLink { path, actual } if !is_auth(path) => format!(
+                "private {} is a symlink{}; holds no credentials, sync removes it",
+                path.display(),
+                actual
+                    .as_ref()
+                    .map(|a| format!(" to {}", a.display()))
+                    .unwrap_or_default()
+            ),
             Drift::PrivateLink { path, actual } => match actual {
                 Some(a) => format!(
                     "private {} is a symlink to {}, sharing another home's credentials; remove it and log in again for this account",
@@ -236,10 +256,40 @@ fn real_kind_size(path: &Path) -> (String, u64) {
     }
 }
 
-/// A writer holds the shadow lock dir when a direct child is named exactly
-/// `active.lock` (T3's own filename test; no liveness check exists there).
+/// A writer holds the shadow lock dir when a direct child ends in `.lock`
+/// other than `.coordination.lock` (T3's own filename test; no liveness
+/// check exists there).
 fn has_active_lock(dir: &Path) -> bool {
-    fs::symlink_metadata(dir.join(ACTIVE_LOCK)).is_ok()
+    fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.ends_with(".lock") && n != COORDINATION_LOCK
+        })
+    })
+}
+
+/// Whether a private path is the credentials file itself.
+pub fn is_auth(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == AUTH)
+}
+
+/// Private symlinks in the shadow (T3 rejects `auth.json`, removes the rest).
+fn private_links(shadow: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let rd = match fs::read_dir(shadow) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+        Ok(rd) => rd,
+    };
+    let mut out = Vec::new();
+    for entry in rd {
+        let entry = entry?;
+        if is_private(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_symlink() {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 fn mkdir_unless_dir(changes: &mut Vec<Change>, path: PathBuf) -> anyhow::Result<()> {
@@ -263,10 +313,21 @@ fn plan_mkdirs(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// Back up and remove private symlinks (T3 removes them on start).
+fn remove_private_links(shadow: &Path, state: &Path) -> anyhow::Result<Vec<Change>> {
+    Ok(private_links(shadow)?
+        .into_iter()
+        .map(|path| Change::BackupRemove {
+            backup: backup_dest(state, &path.file_name().unwrap().to_string_lossy()),
+            path,
+        })
+        .collect())
+}
+
 /// Plan the T3 layout: shared dirs plus an absolute link per eligible entry.
 /// Idempotent. A real entry where a link belongs is a conflict error like
 /// T3's (run `codex fix`); sync never moves real user data aside on its own.
-pub fn plan_materialize(main: &Path, shadow: &Path, _state: &Path) -> anyhow::Result<Vec<Change>> {
+pub fn plan_materialize(main: &Path, shadow: &Path, state: &Path) -> anyhow::Result<Vec<Change>> {
     if self_nested(main, shadow) {
         anyhow::bail!(
             "shadow home {} is the same as or nested in main home {}",
@@ -275,6 +336,12 @@ pub fn plan_materialize(main: &Path, shadow: &Path, _state: &Path) -> anyhow::Re
         );
     }
     let mut changes = plan_mkdirs(main, shadow)?;
+    // Like T3: drop private links except `auth.json` (a decision, see check).
+    changes.extend(
+        remove_private_links(shadow, state)?
+            .into_iter()
+            .filter(|c| !matches!(c, Change::BackupRemove { path, .. } if is_auth(path))),
+    );
     for name in link_set(&main_entries(main)?) {
         let link = shadow.join(&name);
         let target = main.join(&name);
@@ -326,7 +393,7 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
             }
             Ok(_) if name == WRITER_LOCKS && has_active_lock(&link) => out.push(Drift::Deferred {
                 path: link,
-                reason: format!("holds {ACTIVE_LOCK}; left real, not a hard failure"),
+                reason: "holds a writer lock; left real, not a hard failure".to_string(),
             }),
             Ok(_) => {
                 let (kind, size) = real_kind_size(&link);
@@ -359,14 +426,11 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
     // Private files are never linked: a symlink here would share the
     // account's credentials/cache with another home (T3 rejects this too).
     // Regular private files and absent entries are fine and stay silent.
-    for name in PRIVATE {
-        let path = shadow.join(name);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            out.push(Drift::PrivateLink {
-                actual: fs::read_link(&path).ok(),
-                path,
-            });
-        }
+    for path in private_links(shadow)? {
+        out.push(Drift::PrivateLink {
+            actual: fs::read_link(&path).ok(),
+            path,
+        });
     }
     Ok(out)
 }
@@ -477,7 +541,10 @@ pub fn fix(
             }
             Ok(_) => {
                 let replaceable = REPLACEABLE.contains(&name.as_str())
-                    || (name == WRITER_LOCKS && is_dir(&link) && !has_active_lock(&link));
+                    || (name == WRITER_LOCKS && is_dir(&link) && !has_active_lock(&link))
+                    // Empty flock target left by an older layout: no data.
+                    || (name == AUTH_LOCK_LINKED
+                        && fs::symlink_metadata(&link).is_ok_and(|m| m.is_file() && m.len() == 0));
                 if name == HOOK_TRUST && is_dir(&link) {
                     match plan_hook_trust_merge(main, shadow, state)? {
                         Ok(cs) => plan.changes.extend(cs),
@@ -485,7 +552,7 @@ pub fn fix(
                     }
                 } else if name == WRITER_LOCKS && has_active_lock(&link) {
                     plan.deferred.push(format!(
-                        "{} holds {ACTIVE_LOCK}; left real, not a hard failure",
+                        "{} holds a writer lock; left real, not a hard failure",
                         link.display()
                     ));
                 } else if replaceable || force_backup {
@@ -504,21 +571,15 @@ pub fn fix(
             Err(e) => return Err(e.into()),
         }
     }
-    // A symlinked private file would share credentials with another home:
-    // back up the link itself and leave the entry absent (the user must log
-    // in again for that account). Regular private files are never touched.
-    for name in PRIVATE {
-        let path = shadow.join(name);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            plan.changes.push(Change::BackupRemove {
-                path: path.clone(),
-                backup: backup_dest(state, name),
-            });
-            plan.deferred.push(format!(
-                "{} was a symlink sharing another home's credentials; removed, log in again for this account",
-                path.display()
-            ));
-        }
+    // Private symlinks: back up the link itself and leave the entry absent.
+    // Only `auth.json` shares credentials (log in again for that account).
+    // Regular private files are never touched.
+    plan.changes.extend(remove_private_links(shadow, state)?);
+    for path in private_links(shadow)?.iter().filter(|p| is_auth(p)) {
+        plan.deferred.push(format!(
+            "{} was a symlink sharing another home's credentials; removed, log in again for this account",
+            path.display()
+        ));
     }
     Ok(plan)
 }
@@ -749,9 +810,83 @@ mod tests {
         );
         assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
         // Codex's own login lock exists only in the shadow: not drift.
-        fs::remove_file(fx.main.join("auth.json.lock")).unwrap();
-        fs::write(fx.shadow.join("auth.json.lock"), "").unwrap();
+        fs::remove_file(fx.shadow.join("auth.lock")).ok();
+        fs::write(fx.shadow.join("auth.lock"), "").unwrap();
+        fs::write(fx.shadow.join("models_cache.abc.json"), "{}").unwrap();
         assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
+    }
+
+    #[test]
+    fn auth_json_lock_is_linked_like_t3() {
+        let fx = fixture();
+        fs::write(fx.main.join(AUTH_LOCK_LINKED), "").unwrap();
+        sync(&fx);
+        let link = fx.shadow.join(AUTH_LOCK_LINKED);
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fx.main.join(AUTH_LOCK_LINKED)
+        );
+        assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
+        // A real empty lock (T3 refuses to start on it) is fixed without --force-backup.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "").unwrap();
+        assert!(matches!(
+            check(&fx.main, &fx.shadow).unwrap().as_slice(),
+            [Drift::RealEntry { .. }]
+        ));
+        let plan = fix(&fx.main, &fx.shadow, &fx.state, false).unwrap();
+        assert!(plan.deferred.is_empty(), "{:?}", plan.deferred);
+        apply_changes(&plan.changes).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A non-empty one is unknown content: deferred.
+        fs::remove_file(&link).unwrap();
+        fs::write(&link, "x").unwrap();
+        let plan = fix(&fx.main, &fx.shadow, &fx.state, false).unwrap();
+        assert_eq!(plan.deferred.len(), 1);
+    }
+
+    #[test]
+    fn partitioned_models_cache_is_private() {
+        assert!(is_private("models_cache.json"));
+        assert!(is_private("models_cache.gpt.json"));
+        assert!(!is_private("models_cache..json"));
+        assert!(!is_private("models_cache.a.b.json"));
+        assert!(!is_private(AUTH_LOCK_LINKED));
+        let fx = fixture();
+        fs::write(fx.main.join("models_cache.gpt.json"), "{}").unwrap();
+        sync(&fx);
+        assert!(fs::symlink_metadata(fx.shadow.join("models_cache.gpt.json")).is_err());
+        assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
+    }
+
+    #[test]
+    fn materialize_drops_non_auth_private_links_only() {
+        let fx = fixture();
+        for name in PRIVATE {
+            fs::write(fx.main.join(name), "main").unwrap();
+        }
+        sync(&fx);
+        std::os::unix::fs::symlink(fx.main.join("auth.lock"), fx.shadow.join("auth.lock")).unwrap();
+        std::os::unix::fs::symlink(fx.main.join("auth.json"), fx.shadow.join("auth.json")).unwrap();
+        let changes = plan_materialize(&fx.main, &fx.shadow, &fx.state).unwrap();
+        apply_changes(&changes).unwrap();
+        assert!(fs::symlink_metadata(fx.shadow.join("auth.lock")).is_err());
+        assert!(
+            fs::symlink_metadata(fx.shadow.join("auth.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let drift = check(&fx.main, &fx.shadow).unwrap();
+        assert!(
+            matches!(drift.as_slice(), [Drift::PrivateLink { path, .. }] if is_auth(path)),
+            "{drift:?}"
+        );
     }
 
     #[test]
@@ -797,7 +932,8 @@ mod tests {
             "{:?}",
             plan.changes
         );
-        assert_eq!(plan.deferred.len(), 3);
+        // Only the linked `auth.json` needs a fresh login.
+        assert_eq!(plan.deferred.len(), 1);
         assert!(
             plan.deferred.iter().all(|d| d.contains("log in again")),
             "{:?}",
@@ -933,7 +1069,7 @@ mod tests {
         let link = fx.shadow.join(WRITER_LOCKS);
         fs::remove_file(&link).unwrap();
         fs::create_dir_all(&link).unwrap();
-        fs::write(link.join(ACTIVE_LOCK), "held").unwrap();
+        fs::write(link.join("writer-1.lock"), "held").unwrap();
         let drift = check(&fx.main, &fx.shadow).unwrap();
         assert!(
             drift.iter().any(|d| matches!(d, Drift::Deferred { .. })),
@@ -944,7 +1080,7 @@ mod tests {
         assert_eq!(plan.deferred.len(), 1);
         assert!(link.is_dir() && !link.is_symlink());
         // Idle lock dir (only coordination state) is backup-replaced.
-        fs::remove_file(link.join(ACTIVE_LOCK)).unwrap();
+        fs::remove_file(link.join("writer-1.lock")).unwrap();
         fs::write(link.join(".coordination.lock"), "x").unwrap();
         let plan = fix(&fx.main, &fx.shadow, &fx.state, false).unwrap();
         assert!(plan.deferred.is_empty());

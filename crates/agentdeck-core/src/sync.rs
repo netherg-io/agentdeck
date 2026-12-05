@@ -415,7 +415,13 @@ fn classify_codex(id: &str, drift: &codex::Drift) -> SyncItem {
         codex::Drift::PrivateLink { path, .. } => SyncItem::new(
             id,
             "codex",
-            ItemKind::Decision,
+            // Only a linked `auth.json` shares credentials; other private
+            // links hold none and materialize removes them like T3 does.
+            if codex::is_auth(path) {
+                ItemKind::Decision
+            } else {
+                ItemKind::Additive
+            },
             format!("private {} is a symlink", short(path)),
         ),
         codex::Drift::SameHome { .. } => {
@@ -901,22 +907,22 @@ mod tests {
                 && i.detail.contains("mine")),
             "{items:?}"
         );
-        // Shadow-only extra + private symlink -> decision.
+        // Shadow-only extra + linked auth.json -> decision; other private
+        // links hold no credentials -> additive (T3 removes them too).
         fs::write(cx.join("notes.txt"), "scratch").unwrap();
-        fs::write(cx.join("auth.json"), "login").unwrap();
-        std::os::unix::fs::symlink(cx.join("auth.json"), cx.join("models_cache.json")).unwrap();
-        let _ = fs::remove_file(cx.join("models_cache.json"));
+        std::os::unix::fs::symlink("/tmp/elsewhere-auth", cx.join("auth.json")).unwrap();
         std::os::unix::fs::symlink("/tmp/elsewhere", cx.join("models_cache.json")).unwrap();
         let items = gather(&fx.paths, &fx.home, None).unwrap();
         let cx_kinds = kinds(&items, "cx-second");
-        for want in [
-            "shadow-only notes.txt",
-            "private models_cache.json is a symlink",
+        for (want, kind) in [
+            ("shadow-only notes.txt", ItemKind::Decision),
+            ("private auth.json is a symlink", ItemKind::Decision),
+            ("private models_cache.json is a symlink", ItemKind::Additive),
         ] {
             assert!(
-                items.iter().any(|i| i.instance == "cx-second"
-                    && i.kind == ItemKind::Decision
-                    && i.detail == want),
+                items
+                    .iter()
+                    .any(|i| i.instance == "cx-second" && i.kind == kind && i.detail == want),
                 "{items:?}"
             );
         }
