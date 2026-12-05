@@ -827,7 +827,8 @@ mod tests {
             fx.main.join(AUTH_LOCK_LINKED)
         );
         assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
-        // A real empty lock (T3 refuses to start on it) is fixed without --force-backup.
+        // A real empty lock (T3 refuses to start on it) is fixed without
+        // --force-backup.
         fs::remove_file(&link).unwrap();
         fs::write(&link, "").unwrap();
         assert!(matches!(
@@ -875,6 +876,12 @@ mod tests {
         std::os::unix::fs::symlink(fx.main.join("auth.json"), fx.shadow.join("auth.json")).unwrap();
         let changes = plan_materialize(&fx.main, &fx.shadow, &fx.state).unwrap();
         apply_changes(&changes).unwrap();
+        // Converges: a second plan has nothing left to do.
+        assert!(
+            plan_materialize(&fx.main, &fx.shadow, &fx.state)
+                .unwrap()
+                .is_empty()
+        );
         assert!(fs::symlink_metadata(fx.shadow.join("auth.lock")).is_err());
         assert!(
             fs::symlink_metadata(fx.shadow.join("auth.json"))
