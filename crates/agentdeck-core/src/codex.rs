@@ -259,15 +259,16 @@ fn real_kind_size(path: &Path) -> (String, u64) {
 /// A writer holds the shadow lock dir when a direct child ends in `.lock`
 /// other than `.coordination.lock` (T3's own filename test; no liveness
 /// check exists there). An unreadable dir counts as held: never replace
-/// what we cannot inspect.
+/// what we cannot inspect. A non-directory holds nothing.
 fn has_active_lock(dir: &Path) -> bool {
-    fs::read_dir(dir).map_or(true, |rd| {
-        rd.flatten().any(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.ends_with(".lock") && n != COORDINATION_LOCK
+    is_dir(dir)
+        && fs::read_dir(dir).map_or(true, |rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.ends_with(".lock") && n != COORDINATION_LOCK
+            })
         })
-    })
 }
 
 /// Whether a private path is the credentials file itself.
