@@ -286,9 +286,9 @@ fn codex_group(inst: &agentdeck_core::Instance, ctx: &Ctx, main: &Path) -> Group
                         decision_path: Some(path.display().to_string()),
                         ..Item::default()
                     }),
-                    // Extras are left alone, private links need a fresh login
-                    // (their describe() text already says so), the rest is
-                    // informational.
+                    // Extras are left alone, a linked auth.json needs a fresh
+                    // login (describe() says what each private link needs),
+                    // the rest is informational.
                     _ => items.push(Item {
                         key: format!("item:{}", items.len()),
                         text: d.describe(),
