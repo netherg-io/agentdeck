@@ -258,9 +258,10 @@ fn real_kind_size(path: &Path) -> (String, u64) {
 
 /// A writer holds the shadow lock dir when a direct child ends in `.lock`
 /// other than `.coordination.lock` (T3's own filename test; no liveness
-/// check exists there).
+/// check exists there). An unreadable dir counts as held: never replace
+/// what we cannot inspect.
 fn has_active_lock(dir: &Path) -> bool {
-    fs::read_dir(dir).is_ok_and(|rd| {
+    fs::read_dir(dir).map_or(true, |rd| {
         rd.flatten().any(|e| {
             let n = e.file_name();
             let n = n.to_string_lossy();
