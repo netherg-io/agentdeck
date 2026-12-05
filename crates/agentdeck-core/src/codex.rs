@@ -263,10 +263,12 @@ fn real_kind_size(path: &Path) -> (String, u64) {
 fn has_active_lock(dir: &Path) -> bool {
     is_dir(dir)
         && fs::read_dir(dir).map_or(true, |rd| {
-            rd.flatten().any(|e| {
-                let n = e.file_name();
-                let n = n.to_string_lossy();
-                n.ends_with(".lock") && n != COORDINATION_LOCK
+            rd.into_iter().any(|e| {
+                e.map_or(true, |e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    n.ends_with(".lock") && n != COORDINATION_LOCK
+                })
             })
         })
 }
