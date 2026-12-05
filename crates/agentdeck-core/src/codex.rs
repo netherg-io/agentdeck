@@ -413,7 +413,9 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
             for entry in rd {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if links.contains(&name) || is_excluded(&name) {
+                // A login lock without a main counterpart: Codex's own, T3
+                // leaves it alone (it links the name only when main has it).
+                if links.contains(&name) || is_excluded(&name) || name == AUTH_LOCK_LINKED {
                     continue;
                 }
                 // SQLite sidecars of a linked db appear next to the link while it is open.
@@ -541,10 +543,7 @@ pub fn fix(
             }
             Ok(_) => {
                 let replaceable = REPLACEABLE.contains(&name.as_str())
-                    || (name == WRITER_LOCKS && is_dir(&link) && !has_active_lock(&link))
-                    // Empty flock target left by an older layout: no data.
-                    || (name == AUTH_LOCK_LINKED
-                        && fs::symlink_metadata(&link).is_ok_and(|m| m.is_file() && m.len() == 0));
+                    || (name == WRITER_LOCKS && is_dir(&link) && !has_active_lock(&link));
                 if name == HOOK_TRUST && is_dir(&link) {
                     match plan_hook_trust_merge(main, shadow, state)? {
                         Ok(cs) => plan.changes.extend(cs),
@@ -827,8 +826,8 @@ mod tests {
             fx.main.join(AUTH_LOCK_LINKED)
         );
         assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
-        // A real empty lock (T3 refuses to start on it) is fixed without
-        // --force-backup.
+        // A real lock (T3 refuses to start on it) may be held by a login:
+        // reported, and fix defers it without --force-backup.
         fs::remove_file(&link).unwrap();
         fs::write(&link, "").unwrap();
         assert!(matches!(
@@ -836,19 +835,10 @@ mod tests {
             [Drift::RealEntry { .. }]
         ));
         let plan = fix(&fx.main, &fx.shadow, &fx.state, false).unwrap();
-        assert!(plan.deferred.is_empty(), "{:?}", plan.deferred);
-        apply_changes(&plan.changes).unwrap();
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        // A non-empty one is unknown content: deferred.
-        fs::remove_file(&link).unwrap();
-        fs::write(&link, "x").unwrap();
-        let plan = fix(&fx.main, &fx.shadow, &fx.state, false).unwrap();
         assert_eq!(plan.deferred.len(), 1);
+        // Shadow-only (main has none): Codex's own lock, not drift.
+        fs::remove_file(fx.main.join(AUTH_LOCK_LINKED)).unwrap();
+        assert!(check(&fx.main, &fx.shadow).unwrap().is_empty());
     }
 
     #[test]
