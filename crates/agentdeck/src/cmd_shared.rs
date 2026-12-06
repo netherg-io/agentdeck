@@ -143,6 +143,13 @@ pub fn run_mcp(paths: &Paths, cmd: McpCmd) -> anyhow::Result<()> {
             for t in &targets {
                 println!("{}: {}", t.name, t.detail);
             }
+            if let Ok(canonical) = shared::canonical_mcp_servers(&home)
+                && let Ok(t3_root) = agentdeck_core::t3::t3_root()
+            {
+                for issue in shared::antigravity_mcp_tool_parity(&t3_root, &canonical) {
+                    println!("warning: {}", issue.describe());
+                }
+            }
             Ok(())
         }
         McpCmd::Sync { dry_run, prune } => {

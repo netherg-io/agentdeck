@@ -1011,6 +1011,150 @@ pub struct McpTargetStatus {
     pub detail: String,
 }
 
+/// Cross-harness MCP tool-name rule: Antigravity drops tools containing any
+/// character outside `[A-Za-z0-9_-]` (for example literal `.` in upstream names
+/// like `blockfield-cp__settings.read`).
+pub fn is_valid_cross_harness_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An MCP server whose cached Antigravity tool schemas include tool names that
+/// Antigravity refuses to enable, creating a tool-availability gap vs harnesses
+/// that sanitize names client-side (e.g. Codex).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolParityIssue {
+    pub server: String,
+    pub invalid_tools: Vec<String>,
+    pub disallowed_chars: Vec<char>,
+    pub schema_dir: PathBuf,
+}
+
+impl McpToolParityIssue {
+    pub fn describe(&self) -> String {
+        let chars: String = self.disallowed_chars.iter().copied().collect();
+        let shown: Vec<&str> = self
+            .invalid_tools
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect();
+        let more = if self.invalid_tools.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        format!(
+            "MCP tool parity (agy): {} exposes {} tool(s) with disallowed chars [{}] (e.g. {}{}) — Antigravity drops tools outside [A-Za-z0-9_-]",
+            self.server,
+            self.invalid_tools.len(),
+            chars,
+            shown.join(", "),
+            more
+        )
+    }
+}
+
+fn latest_schema_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut best = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    let Ok(rd) = fs::read_dir(dir) else {
+        return best;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(m) = entry.metadata().ok().and_then(|m| m.modified().ok()) {
+            best = Some(best.map_or(m, |cur| cur.max(m)));
+        }
+    }
+    best
+}
+
+/// Inspect Antigravity's on-disk MCP tool schemas (`<profile>/antigravity-acp/mcp/<server>/*.json`)
+/// for canonical servers configured for Antigravity, reporting any server whose
+/// most recently refreshed profile exposes tool names outside `[A-Za-z0-9_-]`.
+pub fn antigravity_mcp_tool_parity(
+    t3_root: &Path,
+    canonical: &Map<String, Value>,
+) -> Vec<McpToolParityIssue> {
+    let agy_root = t3_root.join("userdata/providers/antigravity");
+    let Ok(rd) = fs::read_dir(&agy_root) else {
+        return Vec::new();
+    };
+    let mut profiles: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    profiles.sort();
+    if profiles.is_empty() {
+        return Vec::new();
+    }
+    let mut servers: Vec<&String> = canonical.keys().collect();
+    servers.sort();
+    let mut issues = Vec::new();
+    for server in servers {
+        if antigravity_mcp_spec(&canonical[server]).is_none() {
+            continue;
+        }
+        // Pick the most recently refreshed profile for this server so idle
+        // profiles with stale pre-fix schemas do not produce false positives.
+        let best_dir = profiles
+            .iter()
+            .map(|p| p.join("antigravity-acp/mcp").join(server))
+            .filter(|d| d.is_dir())
+            .max_by(|a, b| {
+                latest_schema_mtime(a)
+                    .cmp(&latest_schema_mtime(b))
+                    .then_with(|| a.cmp(b))
+            });
+        let Some(schema_dir) = best_dir else {
+            continue;
+        };
+        let Ok(files) = fs::read_dir(&schema_dir) else {
+            continue;
+        };
+        let mut invalid_tools = BTreeSet::new();
+        let mut disallowed_chars = BTreeSet::new();
+        for entry in files.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(name) = doc.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_valid_cross_harness_tool_name(name) {
+                for ch in name.chars() {
+                    if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+                        disallowed_chars.insert(ch);
+                    }
+                }
+                invalid_tools.insert(name.to_string());
+            }
+        }
+        if !invalid_tools.is_empty() {
+            issues.push(McpToolParityIssue {
+                server: server.clone(),
+                invalid_tools: invalid_tools.into_iter().collect(),
+                disallowed_chars: disallowed_chars.into_iter().collect(),
+                schema_dir,
+            });
+        }
+    }
+    issues
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct McpTargetDiff {
     pub missing: Vec<String>,
@@ -3467,5 +3611,95 @@ mod tests {
         let oc_doc: Value = serde_json::from_str(&crate::manage::blank_comments(&oc_raw)).unwrap();
         assert!(oc_doc["mcp"].get(crate::manage::SERVER_NAME).is_none());
         assert_eq!(oc_doc["mcp"]["shared"]["url"], "http://127.0.0.1:8080/mcp");
+    }
+
+    #[test]
+    fn cross_harness_tool_name_validation_matches_antigravity_rule() {
+        for ok in [
+            "blockfield-cp__command",
+            "blockfield-cp__settings_read",
+            "dokploy__application-one",
+            "skills_list",
+            "A0_b-9",
+        ] {
+            assert!(is_valid_cross_harness_tool_name(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "blockfield-cp__settings.read",
+            "blockfield-cp__ai.keys.list",
+            "srv__a/b",
+            "srv__a:b",
+            "srv__has space",
+            "srv__юникод",
+        ] {
+            assert!(
+                !is_valid_cross_harness_tool_name(bad),
+                "expected invalid: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_mcp_tool_parity_flags_disallowed_names_and_prefers_latest_profile() {
+        let fx = fixture("mcp-tool-parity");
+        let t3 = fx.home.join(".t3");
+        let old_dir = t3.join("userdata/providers/antigravity/prof-old/antigravity-acp/mcp/shared");
+        let new_dir = t3.join("userdata/providers/antigravity/prof-new/antigravity-acp/mcp/shared");
+        let ignored_dir =
+            t3.join("userdata/providers/antigravity/prof-old/antigravity-acp/mcp/unconfigured");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&ignored_dir).unwrap();
+
+        fs::write(
+            old_dir.join("blockfield-cp__state.json"),
+            r#"{"name":"blockfield-cp__state","parameters":{"type":"object"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            old_dir.join("blockfield-cp__settings.read.json"),
+            r#"{"name":"blockfield-cp__settings.read","parameters":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            old_dir.join("other__ns_slash.json"),
+            r#"{"name":"other__ns/op","parameters":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            ignored_dir.join("bad.dot.json"),
+            r#"{"name":"bad.dot","parameters":null}"#,
+        )
+        .unwrap();
+
+        let canonical: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "shared": {"type": "http", "url": "http://127.0.0.1:8080/mcp"}
+        }))
+        .unwrap();
+
+        let issues = antigravity_mcp_tool_parity(&t3, &canonical);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].server, "shared");
+        assert_eq!(
+            issues[0].invalid_tools,
+            vec![
+                "blockfield-cp__settings.read".to_string(),
+                "other__ns/op".to_string()
+            ]
+        );
+        assert_eq!(issues[0].disallowed_chars, vec!['.', '/']);
+        let desc = issues[0].describe();
+        assert!(desc.contains("shared exposes 2 tool(s)"), "{desc}");
+        assert!(desc.contains("[./]"), "{desc}");
+
+        // Once any profile refreshes with sanitized names (newer mtime), the warning clears.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(
+            new_dir.join("blockfield-cp__settings_read.json"),
+            r#"{"name":"blockfield-cp__settings_read","parameters":{"type":"object"}}"#,
+        )
+        .unwrap();
+        assert!(antigravity_mcp_tool_parity(&t3, &canonical).is_empty());
     }
 }

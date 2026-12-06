@@ -2303,3 +2303,31 @@ fn quota_check_reports_availability_per_instance() {
     assert_eq!(r[1]["five_hour_remaining_pct"], 80.0, "{out}");
     assert_eq!(r[2]["available"], false, "{out}");
 }
+
+#[test]
+fn exported_mcp_tools_use_cross_harness_safe_names() {
+    let workspace = TempDir::new("tool-name-parity");
+    let dir = &workspace.0;
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/instances.toml"),
+        "version = 1\n\n[plugins]\nmcp-server = true\nrouter = true\ncoordinator = true\n",
+    )
+    .unwrap();
+    let replies = session(
+        dir,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    let tools = replies[0]["result"]["tools"]
+        .as_array()
+        .expect("tools/list array");
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(
+            agentdeck_core::shared::is_valid_cross_harness_tool_name(name),
+            "agentdeck MCP tool {name:?} contains characters dropped by Antigravity"
+        );
+    }
+}
