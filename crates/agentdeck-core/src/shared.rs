@@ -1011,14 +1011,15 @@ pub struct McpTargetStatus {
     pub detail: String,
 }
 
+fn is_allowed_cross_harness_tool_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+}
+
 /// Cross-harness MCP tool-name rule: Antigravity drops tools containing any
 /// character outside `[A-Za-z0-9_-]` (for example literal `.` in upstream names
 /// like `blockfield-cp__settings.read`).
 pub fn is_valid_cross_harness_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !name.is_empty() && name.chars().all(is_allowed_cross_harness_tool_char)
 }
 
 /// An MCP server whose cached Antigravity tool schemas include tool names that
@@ -1074,9 +1075,10 @@ fn latest_schema_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     best
 }
 
-/// Inspect Antigravity's on-disk MCP tool schemas (`<profile>/antigravity-acp/mcp/<server>/*.json`)
-/// for canonical servers configured for Antigravity, reporting any server whose
-/// most recently refreshed profile exposes tool names outside `[A-Za-z0-9_-]`.
+/// Inspect Antigravity's on-disk MCP tool schemas
+/// (`<profile>/antigravity-acp/mcp/<server>/*.json`) for canonical servers
+/// configured for Antigravity, reporting any server whose most recently
+/// refreshed profile exposes tool names outside `[A-Za-z0-9_-]`.
 pub fn antigravity_mcp_tool_parity(
     t3_root: &Path,
     canonical: &Map<String, Value>,
@@ -1136,7 +1138,7 @@ pub fn antigravity_mcp_tool_parity(
             };
             if !is_valid_cross_harness_tool_name(name) {
                 for ch in name.chars() {
-                    if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+                    if !is_allowed_cross_harness_tool_char(ch) {
                         disallowed_chars.insert(ch);
                     }
                 }
