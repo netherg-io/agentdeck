@@ -1059,10 +1059,10 @@ impl McpToolParityIssue {
 }
 
 fn latest_schema_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    let mut best = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
     let Ok(rd) = fs::read_dir(dir) else {
-        return best;
+        return None;
     };
+    let mut best: Option<std::time::SystemTime> = None;
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1103,17 +1103,15 @@ pub fn antigravity_mcp_tool_parity(
         if antigravity_mcp_spec(&canonical[server]).is_none() {
             continue;
         }
-        // Pick the most recently refreshed profile for this server so idle
-        // profiles with stale pre-fix schemas do not produce false positives.
+        // Pick the most recently refreshed profile with JSON schemas for this
+        // server so idle profiles with stale pre-fix schemas do not cause false
+        // positives, while an empty newer dir cannot mask an active issue.
         let best_dir = profiles
             .iter()
             .map(|p| p.join("antigravity-acp/mcp").join(server))
-            .filter(|d| d.is_dir())
-            .max_by(|a, b| {
-                latest_schema_mtime(a)
-                    .cmp(&latest_schema_mtime(b))
-                    .then_with(|| a.cmp(b))
-            });
+            .filter_map(|d| latest_schema_mtime(&d).map(|m| (m, d)))
+            .max_by(|(ma, da), (mb, db)| ma.cmp(mb).then_with(|| da.cmp(db)))
+            .map(|(_, d)| d);
         let Some(schema_dir) = best_dir else {
             continue;
         };
@@ -3694,9 +3692,12 @@ mod tests {
         assert!(desc.contains("shared exposes 2 tool(s)"), "{desc}");
         assert!(desc.contains("[./]"), "{desc}");
 
-        // Once any profile refreshes with sanitized names (newer mtime), the warning clears.
+        // An empty newer profile dir must not mask invalid schemas.
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::create_dir_all(&new_dir).unwrap();
+        assert_eq!(antigravity_mcp_tool_parity(&t3, &canonical).len(), 1);
+
+        // Once a profile refreshes with sanitized names, the warning clears.
         fs::write(
             new_dir.join("blockfield-cp__settings_read.json"),
             r#"{"name":"blockfield-cp__settings_read","parameters":{"type":"object"}}"#,
