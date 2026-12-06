@@ -198,6 +198,10 @@ pub fn restore_blocks(paths: &Paths, home: &Path) -> anyhow::Result<Vec<Change>>
     Ok(changes)
 }
 
+/// Prefix for `SyncItem::instance` when reporting cross-harness MCP tool-name
+/// parity issues (read-only diagnostic; config sync cannot fix upstream names).
+pub const MCP_PARITY_PREFIX: &str = "mcp-parity:";
+
 /// Cross-harness MCP drift against canonical `~/.claude.json`: missing servers
 /// are Additive (safe to auto-create); differing configs and malformed files
 /// are Decision. Extra target-only servers stay local unless `--prune` is run.
@@ -255,12 +259,22 @@ pub fn mcp_items(home: &Path, t3_root: Option<&Path>) -> Vec<SyncItem> {
         let res = shared::antigravity_mcp_diff(&agy, &canonical);
         push("agy", "agy", agy, res);
     }
-    if let Some(root) = t3_root
-        && let Ok(configs) = crate::t3::antigravity_mcp_configs(root)
-    {
-        for (id, path) in configs {
-            let res = shared::antigravity_mcp_diff(&path, &canonical);
-            push(&id, "agy", path, res);
+    if let Some(root) = t3_root {
+        if let Ok(configs) = crate::t3::antigravity_mcp_configs(root) {
+            for (id, path) in configs {
+                let res = shared::antigravity_mcp_diff(&path, &canonical);
+                push(&id, "agy", path, res);
+            }
+        }
+        for issue in shared::antigravity_mcp_tool_parity(root, &canonical) {
+            let mut item = SyncItem::new(
+                &format!("{MCP_PARITY_PREFIX}{}", issue.server),
+                "agy",
+                ItemKind::Decision,
+                issue.describe(),
+            );
+            item.path = Some(issue.schema_dir);
+            out.push(item);
         }
     }
     out
@@ -1142,5 +1156,47 @@ mod tests {
         assert!(!text.contains("s3cr3t-value"), "{text}");
         assert!(!text.contains("\"P\""), "{text}");
         let _ = apply_changes(&[]);
+    }
+
+    #[test]
+    fn mcp_items_reports_antigravity_tool_parity_as_decision_and_clears_when_sanitized() {
+        let fx = fixture();
+        fs::write(
+            fx.home.join(".claude.json"),
+            r#"{"mcpServers":{"shared":{"type":"http","url":"http://127.0.0.1:8080/mcp"}}}"#,
+        )
+        .unwrap();
+        let t3_root = fx.dir.join("t3");
+        let schema_dir =
+            t3_root.join("userdata/providers/antigravity/prof-1/antigravity-acp/mcp/shared");
+        fs::create_dir_all(&schema_dir).unwrap();
+        fs::write(
+            schema_dir.join("blockfield-cp__settings.read.json"),
+            r#"{"name":"blockfield-cp__settings.read","parameters":null}"#,
+        )
+        .unwrap();
+
+        let items = mcp_items(&fx.home, Some(&t3_root));
+        let parity = items
+            .iter()
+            .find(|i| i.instance == format!("{MCP_PARITY_PREFIX}shared"))
+            .expect("parity decision item expected");
+        assert_eq!(parity.kind, ItemKind::Decision);
+        assert!(parity.detail.contains("blockfield-cp__settings.read"));
+
+        // Replace with sanitized schema name -> parity drift disappears.
+        fs::remove_file(schema_dir.join("blockfield-cp__settings.read.json")).unwrap();
+        fs::write(
+            schema_dir.join("blockfield-cp__settings_read.json"),
+            r#"{"name":"blockfield-cp__settings_read","parameters":{"type":"object"}}"#,
+        )
+        .unwrap();
+        let after = mcp_items(&fx.home, Some(&t3_root));
+        assert!(
+            after
+                .iter()
+                .all(|i| !i.instance.starts_with(MCP_PARITY_PREFIX)),
+            "parity warning must clear once tools are sanitized: {after:?}"
+        );
     }
 }

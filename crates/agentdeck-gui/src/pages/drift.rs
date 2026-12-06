@@ -379,11 +379,18 @@ pub fn snapshot(ctx: &Ctx) -> Snapshot {
     let mcp_decisions: Vec<Item> = sync::mcp_items(&ctx.home, ctx.t3_root.as_deref())
         .into_iter()
         .filter(|item| item.kind == sync::ItemKind::Decision)
-        .map(|item| Item {
-            key: format!("mcp:{}", item.instance),
-            text: format!("{}: {}", item.instance, item.detail),
-            actions: vec![apply_button()],
-            ..Item::default()
+        .map(|item| {
+            let actions = if item.instance.starts_with(sync::MCP_PARITY_PREFIX) {
+                Vec::new()
+            } else {
+                vec![apply_button()]
+            };
+            Item {
+                key: format!("mcp:{}", item.instance),
+                text: format!("{}: {}", item.instance, item.detail),
+                actions,
+                ..Item::default()
+            }
         })
         .collect();
     if !mcp_decisions.is_empty() {
