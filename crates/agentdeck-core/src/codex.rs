@@ -422,9 +422,13 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
                 if links.contains(&name) || is_excluded(&name) || name == AUTH_LOCK_LINKED {
                     continue;
                 }
-                // SQLite sidecars of a linked db appear next to the link while it is open.
-                if !(name.ends_with("-shm") || name.ends_with("-wal") || name.ends_with("-journal"))
-                {
+                // SQLite sidecars of a db that is linked or present in the shadow.
+                let is_sidecar = ["-shm", "-wal", "-journal"].iter().any(|suf| {
+                    name.strip_suffix(suf).is_some_and(|base| {
+                        links.contains(base) || fs::symlink_metadata(shadow.join(base)).is_ok()
+                    })
+                });
+                if !is_sidecar {
                     out.push(Drift::ExtraEntry { path: entry.path() });
                 }
             }
@@ -794,11 +798,19 @@ mod tests {
     fn sqlite_journal_extra_is_not_drift() {
         let fx = fixture();
         sync(&fx);
+        fs::write(fx.main.join("state.sqlite"), "db").unwrap();
+        sync(&fx);
         let j = fx.shadow.join("state.sqlite-journal");
         std::os::unix::fs::symlink(fx.main.join("state.sqlite-journal"), &j).unwrap();
         let drift = check(&fx.main, &fx.shadow).unwrap();
         assert!(
             drift.iter().all(|d| !matches!(d, Drift::ExtraEntry { .. })),
+            "{drift:?}"
+        );
+        fs::create_dir(fx.shadow.join("work-journal")).unwrap();
+        let drift = check(&fx.main, &fx.shadow).unwrap();
+        assert!(
+            drift.iter().any(|d| matches!(d, Drift::ExtraEntry { .. })),
             "{drift:?}"
         );
     }
