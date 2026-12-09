@@ -422,7 +422,8 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
                 if links.contains(&name) || is_excluded(&name) || name == AUTH_LOCK_LINKED {
                     continue;
                 }
-                // SQLite sidecars of a db that is linked or present in the shadow.
+                // SQLite sidecars of a db that is linked or present in the
+                // shadow.
                 let is_sidecar = ["-shm", "-wal", "-journal"].iter().any(|suf| {
                     name.strip_suffix(suf).is_some_and(|base| {
                         links.contains(base) || fs::symlink_metadata(shadow.join(base)).is_ok()
