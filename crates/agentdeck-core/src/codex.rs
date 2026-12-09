@@ -423,7 +423,8 @@ pub fn check(main: &Path, shadow: &Path) -> anyhow::Result<Vec<Drift>> {
                     continue;
                 }
                 // SQLite sidecars of a linked db appear next to the link while it is open.
-                if !(name.ends_with("-shm") || name.ends_with("-wal")) {
+                if !(name.ends_with("-shm") || name.ends_with("-wal") || name.ends_with("-journal"))
+                {
                     out.push(Drift::ExtraEntry { path: entry.path() });
                 }
             }
@@ -785,6 +786,19 @@ mod tests {
             drift
                 .iter()
                 .all(|d| !matches!(d, Drift::MissingLink { .. })),
+            "{drift:?}"
+        );
+    }
+
+    #[test]
+    fn sqlite_journal_extra_is_not_drift() {
+        let fx = fixture();
+        sync(&fx);
+        let j = fx.shadow.join("state.sqlite-journal");
+        std::os::unix::fs::symlink(fx.main.join("state.sqlite-journal"), &j).unwrap();
+        let drift = check(&fx.main, &fx.shadow).unwrap();
+        assert!(
+            drift.iter().all(|d| !matches!(d, Drift::ExtraEntry { .. })),
             "{drift:?}"
         );
     }
