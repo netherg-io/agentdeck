@@ -399,8 +399,9 @@ fn secret(state: &State) -> Option<(UsageEntry, String)> {
     }
 }
 
-/// Where a typed key goes, as (preview label, file): OpenRouter/Vercel to the
-/// provider's app key file shared with Settings, DeepSeek to its `usage.env` var.
+/// Where a typed key goes, as (preview label, file): OpenRouter/Vercel to
+/// the provider's app key file shared with Settings, DeepSeek to its
+/// `usage.env` var.
 fn key_target(paths: &Paths, entry: &UsageEntry) -> Option<(String, PathBuf)> {
     if is_app_key_kind(entry.kind) {
         let home = PathBuf::from(std::env::var_os("HOME")?);
