@@ -293,12 +293,14 @@ pub fn update(state: &mut State, paths: Paths, msg: Msg) -> Task<Msg> {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            if let Some((entry, key)) = &secret {
-                                write_key(&paths, entry, key).map_err(|e| format!("{e:#}"))?;
+                            // Registry first: a failed add must not rotate a shared provider key.
+                            changes(&paths, &op, false).map_err(|e| format!("{e:#}"))?;
+                            match &secret {
+                                Some((entry, key)) => {
+                                    write_key(&paths, entry, key).map_err(|e| format!("{e:#}"))
+                                }
+                                None => Ok(()),
                             }
-                            changes(&paths, &op, false)
-                                .map(|_| ())
-                                .map_err(|e| format!("{e:#}"))
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -391,7 +393,7 @@ fn provider_groups(data: &Loaded) -> Vec<(&str, usize)> {
 fn secret(state: &State) -> Option<(UsageEntry, String)> {
     let key = state.form.as_ref()?.key.trim().to_string();
     match state.pending.as_ref()?.op.as_ref()? {
-        Op::Add(e) if !key.is_empty() => Some((e.clone(), key)),
+        Op::Add(e) if !key.is_empty() && is_key_kind(e.kind) => Some((e.clone(), key)),
         _ => None,
     }
 }

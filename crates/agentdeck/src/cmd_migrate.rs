@@ -205,6 +205,9 @@ pub fn migrate_ai_usage(paths: &Paths, old: &OldTree, dry_run: bool) -> anyhow::
         println!("  file: kept newer {}", kept.display());
     }
     println!("  remaining owner steps (owner-run, this command never runs them):");
+    println!(
+        "  - enter OpenRouter/Vercel keys in agentdeck (Settings or Quotas); usage.env copies are not read"
+    );
     println!("  - agentdeck usage doctor   (check sources, freshness)");
     println!(
         "  - agentdeck usage once --compat-write-ai-usage   (read T3 quotas and poll balances after stopping the old daemon)"
