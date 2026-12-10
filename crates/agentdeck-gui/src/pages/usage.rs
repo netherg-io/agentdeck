@@ -296,12 +296,14 @@ pub fn update(state: &mut State, paths: Paths, msg: Msg) -> Task<Msg> {
                             // Registry first: a failed add must not
                             // rotate a shared provider key.
                             changes(&paths, &op, false).map_err(|e| format!("{e:#}"))?;
-                            match &secret {
-                                Some((entry, key)) => {
-                                    write_key(&paths, entry, key).map_err(|e| format!("{e:#}"))
-                                }
-                                None => Ok(()),
+                            if let Some((entry, key)) = &secret
+                                && let Err(e) = write_key(&paths, entry, key)
+                            {
+                                // Undo the add so the same id can be retried.
+                                let _ = changes(&paths, &Op::Remove(entry.id.clone()), false);
+                                return Err(format!("{e:#}"));
                             }
+                            Ok(())
                         })
                         .await
                         .map_err(|e| e.to_string())
