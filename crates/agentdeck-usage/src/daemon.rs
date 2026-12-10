@@ -530,6 +530,15 @@ fn doctor_from_root(
         (resolved, source)
     };
 
+    let app_key_source = |provider: &str| {
+        dirs::home_dir()
+            .map(|h| {
+                agentdeck_core::settings::provider_key_file(&h, provider)
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "HOME is not set".to_owned())
+    };
     let sources = accounts
         .iter()
         .map(|a| {
@@ -545,10 +554,10 @@ fn doctor_from_root(
                 AccountConfig::Deepseek { api_key_env, .. } => {
                     ("deepseek", None, api_key_env.clone())
                 }
-                AccountConfig::Openrouter { api_key_env, .. } => {
-                    ("openrouter", None, api_key_env.clone())
+                AccountConfig::Openrouter { .. } => {
+                    ("openrouter", None, app_key_source("openrouter"))
                 }
-                AccountConfig::Vercel { api_key_env, .. } => ("vercel", None, api_key_env.clone()),
+                AccountConfig::Vercel { .. } => ("vercel", None, app_key_source("vercel")),
                 AccountConfig::Antigravity { instance, .. } => {
                     let (inst, src) = t3_source("antigravity", instance.as_deref());
                     ("antigravity", inst, src)

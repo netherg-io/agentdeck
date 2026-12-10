@@ -1003,30 +1003,21 @@ fn quota_estimate_json(c: &Candidate) -> Value {
 
 // --- Jev ---------------------------------------------------------------------
 
-/// Reads a key from `env` or `~/.config/model-route/<file>`.
-fn decision_key(env: &str, file: &str) -> anyhow::Result<String> {
-    let key_file = home_dir()?.join(".config/model-route").join(file);
-    std::env::var(env)
-        .ok()
-        .filter(|k| !k.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string(&key_file)
-                .ok()
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-        })
-        .ok_or_else(|| {
-            JevHttpError {
-                trigger: agentdeck_core::judge::FallbackTrigger::None,
-                is_language_model: false,
-                batch_kind: crate::jev_queue::BatchErrorKind::ChannelWide,
-                message: format!(
-                    "decision key not found: set {env} or write {}",
-                    key_file.display()
-                ),
-            }
-            .into()
-        })
+/// The app-entered key for `provider` (`~/.config/model-route/<provider>.key`).
+fn decision_key(provider: &str) -> anyhow::Result<String> {
+    let home = home_dir()?;
+    agentdeck_core::settings::provider_key(&home, provider).ok_or_else(|| {
+        JevHttpError {
+            trigger: agentdeck_core::judge::FallbackTrigger::None,
+            is_language_model: false,
+            batch_kind: crate::jev_queue::BatchErrorKind::ChannelWide,
+            message: format!(
+                "decision key not found: enter it in agentdeck settings ({})",
+                agentdeck_core::settings::provider_key_file(&home, provider).display()
+            ),
+        }
+        .into()
+    })
 }
 
 /// OpenRouter's question map as Vercel's OpenAI-shaped `/v1/decisions` body:
@@ -1414,7 +1405,7 @@ async fn jev_fetch_endpoint(
     if endpoint.provider == agentdeck_core::settings::PROVIDER_VERCEL {
         let key = match key {
             Some(k) => k.to_string(),
-            None => decision_key("AI_GATEWAY_API_KEY", "vercel.key")?,
+            None => decision_key(agentdeck_core::settings::PROVIDER_VERCEL)?,
         };
         let decisions_url = format!("{}/v1/decisions", bases.vercel.trim_end_matches('/'));
         let chat_url = format!("{}/v1/chat/completions", bases.vercel.trim_end_matches('/'));
@@ -1478,7 +1469,7 @@ async fn jev_fetch_endpoint(
     }
     let key = match key {
         Some(k) => k.to_string(),
-        None => decision_key("JEV_OPENROUTER_API_KEY", "openrouter.key")?,
+        None => decision_key(agentdeck_core::settings::PROVIDER_OPENROUTER)?,
     };
     // OpenRouter chat models only answer on chat completions.
     if !agentdeck_core::judge::is_openrouter_decision_model(&endpoint.model) {

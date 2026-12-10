@@ -50,17 +50,8 @@ struct KeyData {
     usage: f64,
 }
 
-pub async fn fetch(
-    id: &str,
-    name: &str,
-    api_key_env: &str,
-    base_url: &str,
-) -> Result<AccountState> {
-    let api_key =
-        env::var(api_key_env).with_context(|| format!("Переменная {api_key_env} не задана"))?;
-    if api_key.trim().is_empty() {
-        bail!("Переменная {api_key_env} пуста");
-    }
+pub async fn fetch(id: &str, name: &str, base_url: &str) -> Result<AccountState> {
+    let api_key = crate::util::provider_key("openrouter")?;
     fetch_with_key(id, name, &api_key, base_url).await
 }
 

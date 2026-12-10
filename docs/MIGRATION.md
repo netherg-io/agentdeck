@@ -51,6 +51,10 @@ agentdeck service status               # installing the unit does not start it
 
 ## 3. OWNER cutover
 
+First enter any OpenRouter or Vercel keys in agentdeck (Settings or Quotas);
+the app stores them in `~/.config/model-route/<provider>.key`. The migration
+copies the old `secrets.env` to `usage.env`, which is read only for DeepSeek.
+
 ```sh
 systemctl --user disable --now ai-usage.service
 agentdeck usage once --compat-write-ai-usage

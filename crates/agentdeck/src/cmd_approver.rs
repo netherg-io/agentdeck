@@ -166,28 +166,23 @@ fn status(paths: &Paths, as_json: bool) -> anyhow::Result<()> {
     let socket_listening =
         socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_ok();
     let secrets_path = ApproverSecrets::secrets_path(&paths.config_dir);
-    let (telegram_status, secrets_error, secrets) =
+    let (telegram_status, secrets_error) =
         match ApproverSecrets::inspect_readonly(&paths.config_dir) {
             Ok(Some(s)) => {
                 let configured = s.telegram_bot_token.is_some() && s.telegram_owner_id.is_some();
-                (if configured { "configured" } else { "missing" }, None, s)
+                (if configured { "configured" } else { "missing" }, None)
             }
-            Ok(None) => ("missing", None, ApproverSecrets::default()),
-            Err(e) => (
-                "invalid",
-                Some(format!("{e:#}")),
-                ApproverSecrets::default(),
-            ),
+            Ok(None) => ("missing", None),
+            Err(e) => ("invalid", Some(format!("{e:#}"))),
         };
     let telegram_configured = telegram_status == "configured";
     let provider = cfg.judge_provider.as_deref().unwrap_or(PROVIDER_OPENROUTER);
     let model = cfg.judge_model.as_deref().unwrap_or(DEFAULT_DECISION_MODEL);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let judge_key_present = secrets.judge_api_key(provider).is_some()
-        || home
-            .as_deref()
-            .and_then(|h| agentdeck_core::imagegen::gateway_key(&reg, h, provider))
-            .is_some();
+    let judge_key_present = home
+        .as_deref()
+        .and_then(|h| agentdeck_core::settings::provider_key(h, provider))
+        .is_some();
     let audit_path = audit_log_path(&paths.state_dir);
     let recent_audit_count = read_recent(&audit_path, 1000).map(|r| r.len()).unwrap_or(0);
 

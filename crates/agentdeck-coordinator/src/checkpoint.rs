@@ -225,24 +225,7 @@ fn default_endpoint_for(provider: &str) -> anyhow::Result<&'static str> {
 }
 
 fn resolve_api_key(provider: &str) -> Option<String> {
-    let env_keys: &[&str] = match provider {
-        PROVIDER_OPENROUTER => &["OPENROUTER_API_KEY", "JEV_OPENROUTER_API_KEY"],
-        PROVIDER_VERCEL => &["AI_GATEWAY_API_KEY"],
-        _ => return None,
-    };
-    env_keys
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .map(|key| key.trim().to_string())
-        .find(|key| !key.is_empty())
-        .or_else(|| {
-            let path = Path::new(&std::env::var_os("HOME")?)
-                .join(".config/model-route")
-                .join(format!("{provider}.key"));
-            let key = std::fs::read_to_string(path).ok()?;
-            let key = key.trim();
-            (!key.is_empty()).then(|| key.to_string())
-        })
+    agentdeck_core::settings::provider_key(Path::new(&std::env::var_os("HOME")?), provider)
 }
 
 /// Live checkpoint judge over OpenRouter or Vercel AI Gateway.
@@ -1263,6 +1246,9 @@ mod tests {
                 .unwrap();
             std::fs::create_dir_all(&bad_home).unwrap();
             std::fs::write(bad_home.join(".cache"), "not-a-dir").unwrap();
+            let key_dir = bad_home.join(".config/model-route");
+            std::fs::create_dir_all(&key_dir).unwrap();
+            std::fs::write(key_dir.join("openrouter.key"), "test-or-key\n").unwrap();
 
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1273,9 +1259,6 @@ mod tests {
                 .env(CHILD, "1")
                 .env("XDG_RUNTIME_DIR", &untrusted_xdg)
                 .env("HOME", &bad_home)
-                .env("OPENROUTER_API_KEY", "test-or-key")
-                .env_remove("JEV_OPENROUTER_API_KEY")
-                .env_remove("AI_GATEWAY_API_KEY")
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1391,9 +1374,6 @@ mod tests {
                 .env(CHILD, "1")
                 .env("HOME", &home)
                 .env("XDG_RUNTIME_DIR", &xdg)
-                .env_remove("OPENROUTER_API_KEY")
-                .env_remove("JEV_OPENROUTER_API_KEY")
-                .env_remove("AI_GATEWAY_API_KEY")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);

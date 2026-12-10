@@ -52,18 +52,17 @@ pub enum AccountConfig {
         #[serde(default = "default_deepseek_base_url")]
         base_url: String,
     },
+    /// Key: the app-entered `~/.config/model-route/openrouter.key`.
     Openrouter {
         id: String,
         name: String,
-        api_key_env: String,
         #[serde(default = "default_openrouter_base_url")]
         base_url: String,
     },
-    /// Vercel AI Gateway credits.
+    /// Vercel AI Gateway credits. Key: the app-entered `~/.config/model-route/vercel.key`.
     Vercel {
         id: String,
         name: String,
-        api_key_env: String,
         #[serde(default = "default_vercel_base_url")]
         base_url: String,
     },
@@ -226,13 +225,11 @@ pub fn accounts_from_registry(entries: &[UsageEntry]) -> Result<Vec<AccountConfi
             UsageKind::Openrouter => AccountConfig::Openrouter {
                 id: e.id.clone(),
                 name,
-                api_key_env: key_env(e)?,
                 base_url: default_openrouter_base_url(),
             },
             UsageKind::Vercel => AccountConfig::Vercel {
                 id: e.id.clone(),
                 name,
-                api_key_env: key_env(e)?,
                 base_url: default_vercel_base_url(),
             },
             UsageKind::Antigravity => AccountConfig::Antigravity {
@@ -315,7 +312,6 @@ mod tests {
                 AccountConfig::Openrouter {
                     id: "openrouter-main".to_owned(),
                     name: "OpenRouter".to_owned(),
-                    api_key_env: "AI_USAGE_OPENROUTER_OPENROUTER_MAIN".to_owned(),
                     base_url: "https://openrouter.ai/api/v1".to_owned(),
                 },
                 antigravity("agy-main", Some("antigravity")),

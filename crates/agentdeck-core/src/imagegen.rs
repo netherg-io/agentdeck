@@ -3,12 +3,9 @@
 //! sizes per aspect ratio, and image type/size sniffing. HTTP lives in the
 //! binary (`agentdeck imagegen`).
 
-use std::path::Path;
-
 use crate::paths::Paths;
 use crate::registry::Registry;
 use crate::settings::{PROVIDER_OPENROUTER, PROVIDER_VERCEL};
-use crate::usage::UsageKind;
 
 pub const DEFAULT_PROVIDER: &str = PROVIDER_VERCEL;
 pub const DEFAULT_VERCEL_MODEL: &str = "bytedance/seedream-5.0-pro";
@@ -113,36 +110,6 @@ pub fn default_model(provider: &str) -> &'static str {
     } else {
         DEFAULT_VERCEL_MODEL
     }
-}
-
-/// Gateway key: the provider's standard env var, then the matching
-/// `[[usage]]` entry's `api_key_env` (loaded from usage.env), then the
-/// router's `~/.config/model-route/<provider>.key`.
-pub fn gateway_key(reg: &Registry, home: &Path, provider: &str) -> Option<String> {
-    let (env, kind) = if provider == PROVIDER_OPENROUTER {
-        ("OPENROUTER_API_KEY", UsageKind::Openrouter)
-    } else {
-        ("AI_GATEWAY_API_KEY", UsageKind::Vercel)
-    };
-    let nonempty = |s: String| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-    std::env::var(env)
-        .ok()
-        .and_then(nonempty)
-        .or_else(|| {
-            reg.usage
-                .iter()
-                .filter(|u| u.kind == kind)
-                .filter_map(|u| u.api_key_env.as_deref())
-                .find_map(|var| std::env::var(var).ok().and_then(nonempty))
-        })
-        .or_else(|| {
-            std::fs::read_to_string(
-                home.join(".config/model-route")
-                    .join(format!("{provider}.key")),
-            )
-            .ok()
-            .and_then(nonempty)
-        })
 }
 
 /// Request size for `ratio`. GPT Image 1.x only takes 1024x1024, 1536x1024

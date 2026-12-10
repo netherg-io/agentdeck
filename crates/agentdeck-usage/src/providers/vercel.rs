@@ -1,6 +1,5 @@
 //! Vercel AI Gateway credits: `GET {base}/credits` → `{"balance", "total_used"}`.
 
-use std::env;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -56,16 +55,8 @@ fn state_from(id: &str, name: &str, payload: &Value) -> Result<AccountState> {
     })
 }
 
-pub async fn fetch(
-    id: &str,
-    name: &str,
-    api_key_env: &str,
-    base_url: &str,
-) -> Result<AccountState> {
-    let api_key = env::var(api_key_env).with_context(|| format!("{api_key_env} is not set"))?;
-    if api_key.trim().is_empty() {
-        bail!("{api_key_env} is empty");
-    }
+pub async fn fetch(id: &str, name: &str, base_url: &str) -> Result<AccountState> {
+    let api_key = crate::util::provider_key("vercel")?;
     let res = client()
         .get(format!("{}/credits", base_url.trim_end_matches('/')))
         .header(ACCEPT, "application/json")

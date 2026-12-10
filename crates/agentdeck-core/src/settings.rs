@@ -21,6 +21,19 @@ pub const DEFAULT_DECISION_MODEL: &str = "~typesafe/jev-latest";
 pub const PROVIDER_OPENROUTER: &str = "openrouter";
 /// Vercel AI Gateway chat completions; it has no default model.
 pub const PROVIDER_VERCEL: &str = "vercel";
+/// The only store of a gateway provider's API key (OpenRouter, Vercel), written
+/// by the app. Environment variables are never consulted.
+pub fn provider_key_file(home: &Path, provider: &str) -> PathBuf {
+    home.join(".config/model-route")
+        .join(format!("{provider}.key"))
+}
+
+/// The app-entered key for `provider`, if one is saved.
+pub fn provider_key(home: &Path, provider: &str) -> Option<String> {
+    let key = fs::read_to_string(provider_key_file(home, provider)).ok()?;
+    Some(key.trim().to_string()).filter(|k| !k.is_empty())
+}
+
 pub const DEFAULT_REFRESH_SECONDS: u64 = 120;
 pub const DEFAULT_STALE_SECONDS: u64 = 900;
 /// Faster polling spawns a Codex subprocess per account every cycle.

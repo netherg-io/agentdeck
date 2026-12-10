@@ -440,10 +440,8 @@ fn load_approver_spec(paths: &Paths) -> SupervisorState<ApproverSpec> {
     let provider = cfg.judge_provider.as_deref().unwrap_or(PROVIDER_OPENROUTER);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let resolve_key = |prov: &str| {
-        secrets.judge_api_key(prov).map(str::to_string).or_else(|| {
-            home.as_deref()
-                .and_then(|h| agentdeck_core::imagegen::gateway_key(&reg, h, prov))
-        })
+        home.as_deref()
+            .and_then(|h| agentdeck_core::settings::provider_key(h, prov))
     };
     let judge_key = resolve_key(provider);
     let fallback_judge_key = judge_fallback

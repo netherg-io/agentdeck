@@ -121,12 +121,19 @@ fn visibility_path(paths: &Paths) -> PathBuf {
 /// Label key and whether the field is required, per kind.
 fn source_field(kind: UsageKind) -> Option<(&'static str, bool)> {
     match kind {
-        UsageKind::Claude | UsageKind::Codex | UsageKind::Antigravity => None,
-        UsageKind::Deepseek | UsageKind::Openrouter | UsageKind::Vercel => {
-            Some(("usage-api-key-env", false))
-        }
+        UsageKind::Claude
+        | UsageKind::Codex
+        | UsageKind::Antigravity
+        | UsageKind::Openrouter
+        | UsageKind::Vercel => None,
+        UsageKind::Deepseek => Some(("usage-api-key-env", false)),
         UsageKind::OpencodeGo => Some(("usage-db-file", false)),
     }
+}
+
+/// Kinds whose key is the provider's app key file, shared with Settings.
+fn is_app_key_kind(kind: UsageKind) -> bool {
+    matches!(kind, UsageKind::Openrouter | UsageKind::Vercel)
 }
 
 fn is_key_kind(kind: UsageKind) -> bool {
@@ -183,15 +190,19 @@ fn entry_of(form: &Form) -> anyhow::Result<UsageEntry> {
         extra: Default::default(),
     };
     match kind {
-        UsageKind::Deepseek | UsageKind::Openrouter | UsageKind::Vercel => {
+        UsageKind::Deepseek => {
             entry.api_key_env = source;
         }
         UsageKind::OpencodeGo => {
             entry.db_file = source;
         }
-        UsageKind::Claude | UsageKind::Codex | UsageKind::Antigravity => {}
+        UsageKind::Claude
+        | UsageKind::Codex
+        | UsageKind::Antigravity
+        | UsageKind::Openrouter
+        | UsageKind::Vercel => {}
     }
-    if is_key_kind(kind) && entry.api_key_env.is_none() {
+    if kind == UsageKind::Deepseek && entry.api_key_env.is_none() {
         entry.api_key_env = Some(default_key_env(kind, &form.id));
     }
     Ok(entry)
@@ -253,10 +264,10 @@ pub fn update(state: &mut State, paths: Paths, msg: Msg) -> Task<Msg> {
         Msg::AskAdd => {
             if let Some(form) = state.form.clone() {
                 ask(state, &paths, entry_of(&form).map(Op::Add));
-                if let Some((var, _)) = secret(state)
+                if let Some((entry, _)) = secret(state)
+                    && let Some((var, file)) = key_target(&paths, &entry)
                     && let Some(p) = state.pending.as_mut()
                 {
-                    let file = agentdeck_usage::daemon::agentdeck_secrets_file(&paths.config_dir);
                     p.lines.push(fl!(
                         loader(),
                         "usage-key-write",
@@ -282,12 +293,17 @@ pub fn update(state: &mut State, paths: Paths, msg: Msg) -> Task<Msg> {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            if let Some((var, key)) = &secret {
-                                write_secret(&paths, var, key).map_err(|e| format!("{e:#}"))?;
+                            // Registry first: a failed add must not
+                            // rotate a shared provider key.
+                            changes(&paths, &op, false).map_err(|e| format!("{e:#}"))?;
+                            if let Some((entry, key)) = &secret
+                                && let Err(e) = write_key(&paths, entry, key)
+                            {
+                                // Undo the add so the same id can be retried.
+                                let _ = changes(&paths, &Op::Remove(entry.id.clone()), false);
+                                return Err(format!("{e:#}"));
                             }
-                            changes(&paths, &op, false)
-                                .map(|_| ())
-                                .map_err(|e| format!("{e:#}"))
+                            Ok(())
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -376,13 +392,40 @@ fn provider_groups(data: &Loaded) -> Vec<(&str, usize)> {
     groups
 }
 
-/// The pending add's key env var and the typed key, when one was entered.
-fn secret(state: &State) -> Option<(String, String)> {
+/// The pending add and the typed key, when one was entered.
+fn secret(state: &State) -> Option<(UsageEntry, String)> {
     let key = state.form.as_ref()?.key.trim().to_string();
     match state.pending.as_ref()?.op.as_ref()? {
-        Op::Add(e) if !key.is_empty() => e.api_key_env.clone().map(|var| (var, key)),
+        Op::Add(e) if !key.is_empty() && is_key_kind(e.kind) => Some((e.clone(), key)),
         _ => None,
     }
+}
+
+/// Where a typed key goes, as (preview label, file): OpenRouter/Vercel to
+/// the provider's app key file shared with Settings, DeepSeek to its
+/// `usage.env` var.
+fn key_target(paths: &Paths, entry: &UsageEntry) -> Option<(String, PathBuf)> {
+    if is_app_key_kind(entry.kind) {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        return Some((
+            fl!(loader(), "usage-api-key"),
+            agentdeck_core::settings::provider_key_file(&home, entry.kind.as_str()),
+        ));
+    }
+    Some((
+        entry.api_key_env.clone()?,
+        agentdeck_usage::daemon::agentdeck_secrets_file(&paths.config_dir),
+    ))
+}
+
+fn write_key(paths: &Paths, entry: &UsageEntry, key: &str) -> anyhow::Result<()> {
+    let (var, path) =
+        key_target(paths, entry).ok_or_else(|| anyhow::anyhow!("no place to store the key"))?;
+    if is_app_key_kind(entry.kind) {
+        return agentdeck_usage::util::atomic_write_mode(&path, key.as_bytes(), Some(0o600))
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+    }
+    write_secret(paths, &var, key)
 }
 
 fn add_form(form: &Form, instances: &[String]) -> crate::overlay::Modal<'static, Msg> {
@@ -416,11 +459,18 @@ fn add_form(form: &Form, instances: &[String]) -> crate::overlay::Modal<'static,
         if is_key_kind(kind) {
             body.push(field(
                 fl!(loader(), "usage-api-key"),
-                text_input(&fl!(loader(), "usage-api-key-placeholder"), &form.key)
-                    .secure(true)
-                    .on_input(Msg::Key)
-                    .size(size)
-                    .into(),
+                text_input(
+                    &if is_app_key_kind(kind) {
+                        fl!(loader(), "usage-api-key-saved-placeholder")
+                    } else {
+                        fl!(loader(), "usage-api-key-placeholder")
+                    },
+                    &form.key,
+                )
+                .secure(true)
+                .on_input(Msg::Key)
+                .size(size)
+                .into(),
             ));
         }
         if let Some((key, required)) = source_field(kind) {
@@ -429,7 +479,7 @@ fn add_form(form: &Form, instances: &[String]) -> crate::overlay::Modal<'static,
             } else {
                 fl!(loader(), "usage-optional", what = loader().get(key))
             };
-            let placeholder = if is_key_kind(kind) {
+            let placeholder = if kind == UsageKind::Deepseek {
                 default_key_env(
                     kind,
                     if form.id.trim().is_empty() {

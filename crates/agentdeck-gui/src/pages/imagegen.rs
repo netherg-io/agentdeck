@@ -68,8 +68,8 @@ pub fn load(paths: &Paths) -> Msg {
         Ok(reg) => Loaded {
             stored: ig::stored(&reg),
             key_set: (
-                ig::gateway_key(&reg, &home(), PROVIDER_OPENROUTER).is_some(),
-                ig::gateway_key(&reg, &home(), PROVIDER_VERCEL).is_some(),
+                agentdeck_core::settings::provider_key(&home(), PROVIDER_OPENROUTER).is_some(),
+                agentdeck_core::settings::provider_key(&home(), PROVIDER_VERCEL).is_some(),
             ),
             error: None,
         },

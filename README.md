@@ -145,12 +145,13 @@ refresh_seconds = 120   # minimum 15
 stale_seconds = 900     # cached quota data older than this is stale
 ```
 
-Decision keys: OpenRouter reads `JEV_OPENROUTER_API_KEY` or
-`~/.config/model-route/openrouter.key`; Vercel AI Gateway reads
-`AI_GATEWAY_API_KEY` or `~/.config/model-route/vercel.key`. Quota sources of
-kind `vercel` show the gateway's credit balance. Image keys: `AI_GATEWAY_API_KEY` /
-`OPENROUTER_API_KEY`, then the `api_key_env` of the matching `[[usage]]` source,
-then the same `model-route` key files.
+Gateway keys are entered in the app (Settings, Image generation or Quotas) and
+stored only in `~/.config/model-route/openrouter.key` and
+`~/.config/model-route/vercel.key` (0600). The router, the approver and
+coordinator judges, image generation and `openrouter`/`vercel` quota sources all
+read these files; environment variables are ignored. Quota sources of kind
+`vercel` show the gateway's credit balance. DeepSeek quota keys stay in
+`usage.env`.
 
 **Parallel tasks** on each instance sets its router limit; a blank value means
 unlimited. The limit covers active T3 threads and subagents across every

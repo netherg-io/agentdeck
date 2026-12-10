@@ -268,6 +268,7 @@ settings-stale-hint = Cached quota data older than this is marked stale.
 pool-remove-tip = Remove this custom entry
 usage-api-key = API key
 usage-api-key-placeholder = Leave blank if the variable is already set
+usage-api-key-saved-placeholder = Leave blank to keep the saved key
 usage-key-write = Set { $var } in { $path } (0600)
 t3-ready = T3 ready
 t3-disabled = T3 disabled
