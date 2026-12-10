@@ -293,7 +293,8 @@ pub fn update(state: &mut State, paths: Paths, msg: Msg) -> Task<Msg> {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            // Registry first: a failed add must not rotate a shared provider key.
+                            // Registry first: a failed add must not
+                            // rotate a shared provider key.
                             changes(&paths, &op, false).map_err(|e| format!("{e:#}"))?;
                             match &secret {
                                 Some((entry, key)) => {
