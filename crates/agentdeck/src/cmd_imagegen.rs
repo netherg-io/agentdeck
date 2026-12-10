@@ -135,14 +135,9 @@ async fn generate(paths: &Paths, mut a: ImagegenArgs) -> Result<Value, Failure> 
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    let key = ig::gateway_key(&reg, &home, &provider).ok_or_else(|| {
+    let key = agentdeck_core::settings::provider_key(&home, &provider).ok_or_else(|| {
         input(anyhow::anyhow!(
-            "no {provider} key: set {} or write ~/.config/model-route/{provider}.key",
-            if provider == PROVIDER_OPENROUTER {
-                "OPENROUTER_API_KEY"
-            } else {
-                "AI_GATEWAY_API_KEY"
-            }
+            "no {provider} key: enter it in agentdeck settings"
         ))
     })?;
     let full_prompt = labeled_prompt(&prompt, a.edit.is_some(), a.refs.len());

@@ -123,8 +123,6 @@ impl ApproverConfig {
 pub struct ApproverSecrets {
     pub telegram_bot_token: Option<String>,
     pub telegram_owner_id: Option<i64>,
-    pub ai_gateway_api_key: Option<String>,
-    pub openrouter_api_key: Option<String>,
 }
 
 impl fmt::Debug for ApproverSecrets {
@@ -135,14 +133,6 @@ impl fmt::Debug for ApproverSecrets {
                 &self.telegram_bot_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("telegram_owner_id", &self.telegram_owner_id)
-            .field(
-                "ai_gateway_api_key",
-                &self.ai_gateway_api_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "openrouter_api_key",
-                &self.openrouter_api_key.as_ref().map(|_| "[REDACTED]"),
-            )
             .finish()
     }
 }
@@ -221,22 +211,10 @@ impl ApproverSecrets {
                     })?;
                     out.telegram_owner_id = Some(id);
                 }
-                "AI_GATEWAY_API_KEY" => out.ai_gateway_api_key = Some(val.to_string()),
-                "OPENROUTER_API_KEY" | "JEV_OPENROUTER_API_KEY" => {
-                    out.openrouter_api_key = Some(val.to_string());
-                }
                 _ => {}
             }
         }
         Ok(out)
-    }
-
-    pub fn judge_api_key(&self, provider: &str) -> Option<&str> {
-        match provider {
-            PROVIDER_VERCEL => self.ai_gateway_api_key.as_deref(),
-            PROVIDER_OPENROUTER => self.openrouter_api_key.as_deref(),
-            _ => None,
-        }
     }
 }
 
@@ -329,16 +307,12 @@ mod tests {
             Some("tok-secret-123")
         );
         assert_eq!(secrets.telegram_owner_id, Some(4242));
-        assert_eq!(secrets.judge_api_key(PROVIDER_VERCEL), Some("gw-key"));
-        assert_eq!(secrets.judge_api_key(PROVIDER_OPENROUTER), Some("or-key"));
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
         let dbg = format!("{secrets:?}");
         assert!(!dbg.contains("tok-secret-123"));
-        assert!(!dbg.contains("gw-key"));
-        assert!(!dbg.contains("or-key"));
         let _ = fs::remove_dir_all(&dir);
     }
 

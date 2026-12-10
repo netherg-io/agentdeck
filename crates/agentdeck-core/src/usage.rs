@@ -117,9 +117,15 @@ impl UsageEntry {
                 no("api_key_env", &self.api_key_env)?;
                 no("db_file", &self.db_file)?;
             }
-            UsageKind::Deepseek | UsageKind::Openrouter | UsageKind::Vercel => {
+            UsageKind::Deepseek => {
                 // Keys live in the 0600 env file; the schema only holds the var name.
                 req("api_key_env", &self.api_key_env)?;
+                no("db_file", &self.db_file)?;
+            }
+            UsageKind::Openrouter | UsageKind::Vercel => {
+                // The key is the app-entered `settings::provider_key_file`; a legacy
+                // `api_key_env` is dropped so the next registry write removes it.
+                self.api_key_env = None;
                 no("db_file", &self.db_file)?;
             }
             UsageKind::OpencodeGo => {

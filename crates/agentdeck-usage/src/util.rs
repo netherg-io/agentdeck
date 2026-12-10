@@ -27,6 +27,17 @@ pub fn expand_home(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The app-entered API key of a gateway provider (OpenRouter, Vercel).
+pub fn provider_key(provider: &str) -> anyhow::Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+    agentdeck_core::settings::provider_key(&home, provider).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no {provider} key: enter it in agentdeck ({})",
+            agentdeck_core::settings::provider_key_file(&home, provider).display()
+        )
+    })
+}
+
 pub fn runtime_dir() -> PathBuf {
     if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("ai-usage");

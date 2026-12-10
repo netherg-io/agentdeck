@@ -908,7 +908,7 @@ pub fn status(paths: &Paths, home: &Path, exe: &Path) -> Vec<PluginStatus> {
         detail: router_detail(paths, home, exe),
     });
     let ig = crate::imagegen::read(&reg);
-    let key = crate::imagegen::gateway_key(&reg, home, &ig.provider).is_some();
+    let key = crate::settings::provider_key(home, &ig.provider).is_some();
     out.push(PluginStatus {
         name: PLUGIN_IMAGEGEN,
         enabled: plugin_enabled(&reg, PLUGIN_IMAGEGEN),

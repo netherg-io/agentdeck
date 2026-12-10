@@ -32,18 +32,10 @@ pub async fn fetch(account: AccountConfig, stale_seconds: i64) -> AccountState {
             api_key_env,
             base_url,
         } => deepseek::fetch(&id, &name, &api_key_env, &base_url).await,
-        AccountConfig::Openrouter {
-            id,
-            name,
-            api_key_env,
-            base_url,
-        } => openrouter::fetch(&id, &name, &api_key_env, &base_url).await,
-        AccountConfig::Vercel {
-            id,
-            name,
-            api_key_env,
-            base_url,
-        } => vercel::fetch(&id, &name, &api_key_env, &base_url).await,
+        AccountConfig::Openrouter { id, name, base_url } => {
+            openrouter::fetch(&id, &name, &base_url).await
+        }
+        AccountConfig::Vercel { id, name, base_url } => vercel::fetch(&id, &name, &base_url).await,
         AccountConfig::Antigravity {
             id, name, instance, ..
         } => antigravity::fetch(&id, &name, instance.as_deref(), stale_seconds).await,

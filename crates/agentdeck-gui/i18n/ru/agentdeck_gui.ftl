@@ -275,6 +275,7 @@ settings-stale-hint = Кэшированные данные квот старш�
 pool-remove-tip = Удалить свою запись
 usage-api-key = API-ключ
 usage-api-key-placeholder = Пусто, если переменная уже задана
+usage-api-key-saved-placeholder = Пусто — оставить сохранённый ключ
 usage-key-write = Записать { $var } в { $path } (0600)
 t3-ready = T3 готов
 t3-disabled = T3 выключен

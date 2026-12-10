@@ -150,30 +150,26 @@ impl std::fmt::Display for Provider {
 }
 
 impl Provider {
-    /// The router reads this env var first, then [`Provider::key_file`].
-    fn key_env(self) -> &'static str {
+    fn id(self) -> &'static str {
         match self {
-            Self::OpenRouter => "JEV_OPENROUTER_API_KEY",
-            Self::Vercel => "AI_GATEWAY_API_KEY",
+            Self::OpenRouter => settings::PROVIDER_OPENROUTER,
+            Self::Vercel => settings::PROVIDER_VERCEL,
         }
     }
 
     pub(crate) fn key_file(self) -> PathBuf {
-        let name = match self {
-            Self::OpenRouter => "openrouter.key",
-            Self::Vercel => "vercel.key",
-        };
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".config/model-route")
-            .join(name)
+        settings::provider_key_file(&home(), self.id())
     }
 
     fn key_set(self) -> bool {
-        std::env::var(self.key_env()).is_ok_and(|k| !k.is_empty())
-            || std::fs::read_to_string(self.key_file()).is_ok_and(|k| !k.trim().is_empty())
+        settings::provider_key(&home(), self.id()).is_some()
     }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 pub fn load(paths: &Paths) -> Msg {
