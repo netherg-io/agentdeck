@@ -265,7 +265,7 @@ fn tools() -> Value {
         },
         {
             "name": "quota_check",
-            "description": "Live 5-hour and weekly quota left on T3 provider instances, from T3 usage caches. Without the router, call it before `delegate_task` and skip targets with `available: false` (unhealthy, or under 1% left in a window); a missing cache reports unknown windows as available.",
+            "description": "Live 5-hour and weekly quota left on T3 provider instances, from T3 usage caches. Without the router, consider checking before `delegate_task`. Unhealthy targets or those under 1% in a window report `available: false`. A missing cache reports unknown windows as available.",
             "inputSchema": {
                 "type": "object",
                 "required": ["targets"],

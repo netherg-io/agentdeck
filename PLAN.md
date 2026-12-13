@@ -43,10 +43,8 @@ instance management and API-key balances work independently. License: GPLv3 (ai-
 - agent-process plugin (owner, 2026-10-24): the bash `~/.general/scripts/agent-process` is ported into the binary
   with an identical CLI (`start/list/status/stop`, exit codes, `--force`/`--grace-seconds`/`--no-escalate`), identical
   registry (`$XDG_RUNTIME_DIR/ai-agent-processes/<id>.json`, same keys) and env tags (`AI_AGENT_PROCESS_ID/OWNER`).
-  Enable = `~/.local/bin/agent-process` -> agentdeck (argv[0] dispatch) plus its instruction marker block ("start
-  servers only via agent-process ..."); disable removes both. `agent-process.test.sh` moves into the repo and must pass
-  against the port. The general process-ownership policy (never stop user-owned processes) stays hand-written and is
-  never edited by agentdeck; only the agent-process usage lines move into the plugin's block.
+  Enable links `~/.local/bin/agent-process` to agentdeck (argv[0] dispatch). Disable removes the link.
+  Synchronization removes the older launcher and quota instruction blocks and preserves handwritten rules.
 - Processes page (owner, 2026-10-24): live tree of agent-related processes grouped by owning session (agent-process
   registry owner, T3 `t3code-*.scope` units mapped to T3 threads, harness processes and descendants by ancestry/env),
   with CPU/RSS/IO from /proc and per-scope cgroup stats. Stop = SIGTERM to the process group, grace, then optional
