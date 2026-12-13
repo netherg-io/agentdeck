@@ -29,15 +29,6 @@ pub const PLUGINS: [&str; 7] = [
     PLUGIN_APPROVER,
 ];
 
-/// Marker of the delegation rule used while the router is off.
-pub const QUOTA_MARKER: &str = "delegation-quota";
-pub const QUOTA_BLOCK: &str = "Before each `delegate_task`, call the agentdeck MCP tool `quota_check` with the target `providerInstanceId` and model. On `available: false`, pick another instance or model, or wait for the reset it reports.";
-
-/// agent-process instruction block. Every mention of the launcher lives here
-/// so disabling the plugin or uninstalling agentdeck leaves no stale rules;
-/// the general process-ownership policy stays hand-written.
-pub const AGENT_PROCESS_BLOCK: &str = "Start long-running processes (dev/preview/watch servers, daemons) only with `agent-process start --name <name> --cwd <project> -- <command>`; its record is the launch proof for the process rules. Inspect with `agent-process list` / `status <id>`, stop your own or your child's with `agent-process stop <id>`; `--force` on another session's process only with explicit user approval.";
-
 pub fn is_known(name: &str) -> bool {
     PLUGINS.contains(&name)
 }
@@ -237,8 +228,8 @@ pub fn plan_marker_files(
         if seen.contains(&key) {
             continue;
         }
-        seen.push(key);
-        let old = match fs::read(file) {
+        seen.push(key.clone());
+        let old = match fs::read(&key) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -258,7 +249,7 @@ pub fn plan_marker_files(
             .is_some()
             .then(|| backup_dest(state_dir, file_name(file)));
         changes.push(Change::WriteFile {
-            path: file.clone(),
+            path: key,
             contents: new_text.into_bytes(),
             old,
             backup,
@@ -273,10 +264,7 @@ fn file_name(path: &Path) -> &str {
         .unwrap_or("instructions")
 }
 
-/// Agentdeck owns its marker blocks: an enabled plugin's block must match
-/// the generated text, a disabled plugin's block must be absent. Plans both
-/// blocks per existing file in one write (symlinked duplicates collapse);
-/// missing files are never created here.
+/// Reconcile all marker blocks in one write per existing instruction file.
 pub fn plan_managed_blocks(
     reg: &Registry,
     home: &Path,
@@ -284,15 +272,10 @@ pub fn plan_managed_blocks(
 ) -> anyhow::Result<Vec<Change>> {
     let router = plugin_enabled(reg, PLUGIN_ROUTER).then(crate::router::router_block);
     let blocks = [
-        (
-            PLUGIN_AGENT_PROCESS,
-            plugin_enabled(reg, PLUGIN_AGENT_PROCESS).then_some(AGENT_PROCESS_BLOCK),
-        ),
+        // Remove obsolete instructions on upgrade, even for enabled plugins.
+        (PLUGIN_AGENT_PROCESS, None),
+        ("delegation-quota", None),
         (crate::router::ROUTER_MARKER, router.as_deref()),
-        (
-            QUOTA_MARKER,
-            (router.is_none() && plugin_enabled(reg, PLUGIN_MCP_SERVER)).then_some(QUOTA_BLOCK),
-        ),
         (
             PLUGIN_MCP_SERVER,
             plugin_enabled(reg, PLUGIN_MCP_SERVER).then_some(crate::manage::MCP_BLOCK),
@@ -307,8 +290,8 @@ pub fn plan_managed_blocks(
         if seen.contains(&key) {
             continue;
         }
-        seen.push(key);
-        let old = fs::read(&file)?;
+        seen.push(key.clone());
+        let old = fs::read(&key)?;
         let old_text = std::str::from_utf8(&old)
             .map_err(|_| anyhow::anyhow!("{} is not valid UTF-8", file.display()))?;
         let mut text = old_text.to_string();
@@ -321,7 +304,7 @@ pub fn plan_managed_blocks(
         }
         if text != old_text {
             changes.push(Change::WriteFile {
-                path: file.clone(),
+                path: key,
                 contents: text.into_bytes(),
                 old: Some(old),
                 backup: Some(backup_dest(state_dir, file_name(&file))),
@@ -331,8 +314,7 @@ pub fn plan_managed_blocks(
     Ok(changes)
 }
 
-/// Bring every agentdeck block in line with the registry after a plugin toggle
-/// (the router-off delegation rule depends on two plugins).
+/// Bring every agentdeck block in line with the registry after a plugin toggle.
 pub fn sync_managed_blocks(paths: &Paths, home: &Path) -> anyhow::Result<()> {
     let reg = Registry::load(paths)?;
     apply_changes(&plan_managed_blocks(&reg, home, &paths.state_dir)?)
@@ -484,7 +466,7 @@ pub(crate) fn link_is_ours(link: &Path, exe: &Path) -> bool {
     })
 }
 
-/// Plan `agent-process` enable: symlink plus instruction block. An existing
+/// Plan `agent-process` enable: link and remove any legacy block. An existing
 /// foreign file/link refuses unless `replace` backs it up first.
 pub fn plan_enable_agent_process(
     home: &Path,
@@ -520,7 +502,7 @@ pub fn plan_enable_agent_process(
     changes.extend(plan_marker_files(
         files,
         PLUGIN_AGENT_PROCESS,
-        Some(AGENT_PROCESS_BLOCK),
+        None,
         state_dir,
     )?);
     Ok(changes)
@@ -871,13 +853,12 @@ pub struct PluginStatus {
 /// Read-only status for the CLI/GUI (never writes, never starts anything).
 pub fn status(paths: &Paths, home: &Path, exe: &Path) -> Vec<PluginStatus> {
     let reg = Registry::load(paths).unwrap_or_default();
-    let files = default_instruction_files(home);
     let mut out = Vec::new();
     out.push(PluginStatus {
         name: PLUGIN_AGENT_PROCESS,
         enabled: plugin_enabled(&reg, PLUGIN_AGENT_PROCESS),
         available: true,
-        detail: agent_process_detail(home, exe, &files),
+        detail: agent_process_detail(home, exe),
     });
     let unit = crate::service::status(paths).ok();
     out.push(PluginStatus {
@@ -1124,33 +1105,14 @@ fn plan_disable_router(
     Ok(changes)
 }
 
-fn agent_process_detail(home: &Path, exe: &Path, files: &[PathBuf]) -> Vec<String> {
+fn agent_process_detail(home: &Path, exe: &Path) -> Vec<String> {
     let link = agent_process_link(home);
     let link_line = match fs::symlink_metadata(&link) {
         Err(_) => "launcher: missing".to_string(),
         Ok(_) if link_is_ours(&link, exe) => "launcher: installed".to_string(),
         Ok(_) => "launcher: foreign file".to_string(),
     };
-    let begin = begin_marker(PLUGIN_AGENT_PROCESS);
-    let mut with_block = 0;
-    let mut present = 0;
-    let mut seen: Vec<PathBuf> = Vec::new();
-    for file in files {
-        let key = fs::canonicalize(file).unwrap_or_else(|_| file.clone());
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        let Ok(bytes) = fs::read(file) else { continue };
-        present += 1;
-        if String::from_utf8_lossy(&bytes)
-            .lines()
-            .any(|l| l.trim() == begin)
-        {
-            with_block += 1;
-        }
-    }
-    vec![link_line, format!("block: {with_block}/{present} files")]
+    vec![link_line]
 }
 
 /// Full enable plan (files + registry flag) for the CLI/GUI preview.
@@ -1662,11 +1624,7 @@ mod tests {
         Registry::update(&paths, |r| set_plugin_flag(r, PLUGIN_AGENT_PROCESS, true)).unwrap();
         assert!(fs::read_link(agent_process_link(&home)).unwrap() == exe);
         for f in &files {
-            let text = fs::read_to_string(f).unwrap();
-            assert!(text.contains(&begin_marker(PLUGIN_AGENT_PROCESS)), "{f:?}");
-            assert!(text.starts_with(
-                String::from_utf8(before[f].clone()).unwrap()[..].trim_end_matches('\n')
-            ));
+            assert_eq!(fs::read(f).unwrap(), before[f], "{f:?}");
         }
         // Enabling twice plans nothing.
         assert!(
@@ -1689,8 +1647,12 @@ mod tests {
         let _env = test_env_lock();
         let (_g, home, paths, files, exe) = setup("symlink");
         fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::write(&files[0], "shared\n").unwrap();
-        std::os::unix::fs::symlink(&files[0], &files[1]).unwrap();
+        fs::write(
+            &files[1],
+            "shared\n<!-- agent-process:begin -->\nold\n<!-- agent-process:end -->\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&files[1], &files[0]).unwrap();
         let changes =
             plan_enable_agent_process(&home, &files, &exe, false, &paths.state_dir).unwrap();
         let writes = changes
@@ -1699,8 +1661,9 @@ mod tests {
             .count();
         assert_eq!(writes, 1);
         apply_changes(&changes).unwrap();
+        assert_eq!(fs::read_link(&files[0]).unwrap(), files[1]);
         let text = fs::read_to_string(&files[0]).unwrap();
-        assert_eq!(text.matches(&begin_marker(PLUGIN_AGENT_PROCESS)).count(), 1);
+        assert_eq!(text, "shared\n");
     }
 
     #[test]

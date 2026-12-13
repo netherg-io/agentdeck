@@ -178,7 +178,7 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   `~/.local/bin/claude` (bare `claude` when that file is absent) before it
   removes that link.
 - `agent-process` — supervised background processes with the same CLI and
-  registry as the standalone script it replaces.
+  registry as the standalone script it replaces. Enabling it installs the launcher without adding process rules.
 - `imagegen` — `agentdeck imagegen` plus the `imagegen-gateway` skill, synced to
   every harness. The skill tells agents to use it only when no built-in image
   tool or other image skill works, because every call is billed. Image-only
@@ -201,7 +201,7 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   uses Python 3 and OpenSSH.
 - `mcp-server` — registers `agentdeck mcp-server` (stdio MCP) in every harness
   (Claude profiles, Codex, Antigravity, OpenCode) and adds an instruction block
-  telling models to use it. Tools: `skills_list` (origins, invocation and
+  listing the sources of instructions and skills. Tools: `skills_list` (origins, invocation and
   conflicts such as a shared skill shadowing a Codex system skill),
   `skill_install` / `skill_remove` (local dir or GitHub, global or one
   project), `skill_invocation`, `instructions_read` / `instructions_edit`
@@ -221,8 +221,8 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   checklists and backlog grouped by T3 project, hides empty and completed
   checklists by default, and writes status-change reports to
   `coordinator/reports.jsonl` with desktop notifications. `quota_check`
-  reports the 5-hour and weekly quota left on T3 instances; while `router` is
-  off, an instruction block tells agents to call it before `delegate_task`.
+  reports the 5-hour and weekly quota left on T3 instances. Without the router,
+  agents can check availability before `delegate_task`.
   `route_batch` is listed only while `router` is on.
   Disable removes the registrations and restores each harness
   file byte for byte.

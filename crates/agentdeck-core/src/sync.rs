@@ -791,7 +791,7 @@ mod tests {
         let set = |on: bool| {
             Registry::update(&fx.paths, |r| {
                 for name in [
-                    crate::plugins::PLUGIN_AGENT_PROCESS,
+                    crate::plugins::PLUGIN_MCP_SERVER,
                     crate::plugins::PLUGIN_ROUTER,
                 ] {
                     if on {
@@ -823,10 +823,8 @@ mod tests {
         let link = fx.home.join(".claude/skills/t3-routed-workflow");
         assert_eq!(fs::read_link(&link).unwrap(), skill.parent().unwrap());
         let fresh = fs::read_to_string(&agents).unwrap();
-        assert!(
-            fresh.starts_with("me\n<!-- agent-process:begin -->\n"),
-            "{fresh}"
-        );
+        assert!(fresh.starts_with("me\n"), "{fresh}");
+        assert!(fresh.contains(crate::manage::MCP_BLOCK));
         assert!(fresh.contains("<!-- model-route:begin -->"), "{fresh}");
         assert!(block_items().is_empty());
 
@@ -839,7 +837,7 @@ mod tests {
         // A hand edit inside a block is reverted; text outside survives.
         let edited = fresh
             .replacen("me\n", "me\nmine\n", 1)
-            .replace("agent-process list", "agent-process ls");
+            .replace(crate::manage::MCP_BLOCK, "edited");
         fs::write(&agents, &edited).unwrap();
         assert_eq!(block_items().len(), 1);
         apply_additive(&fx.paths, &fx.home, None).unwrap();
