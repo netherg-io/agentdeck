@@ -228,8 +228,8 @@ pub fn plan_marker_files(
         if seen.contains(&key) {
             continue;
         }
-        seen.push(key);
-        let old = match fs::read(file) {
+        seen.push(key.clone());
+        let old = match fs::read(&key) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
@@ -249,7 +249,7 @@ pub fn plan_marker_files(
             .is_some()
             .then(|| backup_dest(state_dir, file_name(file)));
         changes.push(Change::WriteFile {
-            path: file.clone(),
+            path: key,
             contents: new_text.into_bytes(),
             old,
             backup,
@@ -290,8 +290,8 @@ pub fn plan_managed_blocks(
         if seen.contains(&key) {
             continue;
         }
-        seen.push(key);
-        let old = fs::read(&file)?;
+        seen.push(key.clone());
+        let old = fs::read(&key)?;
         let old_text = std::str::from_utf8(&old)
             .map_err(|_| anyhow::anyhow!("{} is not valid UTF-8", file.display()))?;
         let mut text = old_text.to_string();
@@ -304,7 +304,7 @@ pub fn plan_managed_blocks(
         }
         if text != old_text {
             changes.push(Change::WriteFile {
-                path: file.clone(),
+                path: key,
                 contents: text.into_bytes(),
                 old: Some(old),
                 backup: Some(backup_dest(state_dir, file_name(&file))),
@@ -314,8 +314,7 @@ pub fn plan_managed_blocks(
     Ok(changes)
 }
 
-/// Bring every agentdeck block in line with the registry after a plugin toggle
-/// (the router-off delegation rule depends on two plugins).
+/// Bring every agentdeck block in line with the registry after a plugin toggle.
 pub fn sync_managed_blocks(paths: &Paths, home: &Path) -> anyhow::Result<()> {
     let reg = Registry::load(paths)?;
     apply_changes(&plan_managed_blocks(&reg, home, &paths.state_dir)?)
@@ -1649,11 +1648,11 @@ mod tests {
         let (_g, home, paths, files, exe) = setup("symlink");
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::write(
-            &files[0],
+            &files[1],
             "shared\n<!-- agent-process:begin -->\nold\n<!-- agent-process:end -->\n",
         )
         .unwrap();
-        std::os::unix::fs::symlink(&files[0], &files[1]).unwrap();
+        std::os::unix::fs::symlink(&files[1], &files[0]).unwrap();
         let changes =
             plan_enable_agent_process(&home, &files, &exe, false, &paths.state_dir).unwrap();
         let writes = changes
@@ -1662,6 +1661,7 @@ mod tests {
             .count();
         assert_eq!(writes, 1);
         apply_changes(&changes).unwrap();
+        assert_eq!(fs::read_link(&files[0]).unwrap(), files[1]);
         let text = fs::read_to_string(&files[0]).unwrap();
         assert_eq!(text, "shared\n");
     }

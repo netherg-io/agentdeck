@@ -1398,7 +1398,10 @@ mod tests {
                 end_marker(name)
             ));
         }
-        fs::write(&file, old).unwrap();
+        let target = home.join(".claude/CLAUDE.md");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, old).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
         apply_changes(&plan_managed_blocks(&reg, &home, &paths.state_dir).unwrap()).unwrap();
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
