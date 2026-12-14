@@ -1,6 +1,6 @@
 # agentdeck
 
-Linux-only manager for harness instances and accounts: Claude Code, Codex,
+Linux-only manager for AI coding CLI profiles and workspaces: Claude Code, Codex,
 OpenCode and Antigravity (`agy`). One Rust binary holds the CLI, the iced GUI
 and the usage daemon. The AI Usage panel widget is available for KDE Plasma 6.
 
@@ -12,8 +12,8 @@ What it does:
 - Reads subscription quotas from T3 Code's cache and polls API-key balances
   (OpenRouter, Vercel AI Gateway, DeepSeek). Publishes one `state.json` for the
   panel, GUI and router. Login uses the official CLIs inside agentdeck's PTY.
-- Syncs shared state across instances: secondary accounts, Codex shadow
-  homes, skills, instruction files, MCP lists, terminal wrappers.
+- Syncs shared state across profiles: provider configs, workspace
+  settings, skills, instruction files, MCP lists, terminal wrappers.
 - Ships built-in plugins with no standalone copies: usage monitoring, the model
   router, the agent-process supervisor and gateway image generation.
 
@@ -44,7 +44,7 @@ kpackagetool6 --type Plasma/Applet --install agentdeck-ai-usage.plasmoid
 
 From a source checkout, pass the `plasma/` directory instead. The widget reads
 quotas and balances from the daemon's `state.json`, uses panel order and visibility
-from `ai-usage-visibility.json`, and masks account emails until clicked.
+from `ai-usage-visibility.json`, and masks profile labels until clicked.
 
 Then add **AI Usage** to a panel. To update an installed widget, use `--upgrade`
 and restart the shell with `systemctl --user restart plasma-plasmashell`.
@@ -80,9 +80,9 @@ agentdeck pool          model catalog and explicit routing selections
 agentdeck usage         [[usage]] quota sources (add/remove/once/doctor)
 agentdeck daemon        usage daemon (single writer)
 agentdeck login <id>    official login CLI for an instance inside a PTY
-agentdeck claude        sync and drift-check secondary Claude accounts
-agentdeck codex         sync, check and fix Codex shadow homes
-agentdeck opencode      show OpenCode accounts, switch the active one
+agentdeck claude        sync and drift-check Claude Code profiles
+agentdeck codex         sync, check and fix Codex workspace configs
+agentdeck opencode      inspect and switch OpenCode profiles
 agentdeck harness       detect binaries, run official updaters/installers
 agentdeck t3            T3 providerInstances status, sync and import
 agentdeck sync          background sync drift status and manual runs
@@ -163,7 +163,7 @@ limited instances are blocked. Workflows only enforce dependencies; legacy
 `concurrency` values are accepted and ignored.
 
 Each instance has a **CLI** button that opens its CLI in a terminal with the
-correct account. From a terminal, use `agentdeck instance run <id> -- <args>`.
+selected profile. From a terminal, use `agentdeck instance run <id> -- <args>`.
 Instance wrappers no longer add application menu entries. To remove legacy
 Agentdeck provider shortcuts, use `agentdeck wrapper remove-launchers` (supports
 `--dry-run`); the wrapper commands themselves are kept.
