@@ -12,7 +12,7 @@ use agentdeck_coordinator::checkpoint::{
 use agentdeck_coordinator::config::{CoordinatorConfig, CoordinatorPoolEntry};
 use agentdeck_coordinator::hygiene::{check_disk_ok, find_stale_worktrees};
 use agentdeck_coordinator::pool::{
-    PoolKey, PoolSelection, QuotaWindowView, eligible, pool_key, quota_from_t3_cache,
+    PoolKey, PoolSelection, QuotaWindowView, eligible, pool_key, quota_from_t3_cache_at,
     select_coordinator, should_proactively_rotate,
 };
 use agentdeck_core::settings;
@@ -142,6 +142,7 @@ pub fn collect_pool_quotas(
     cfg: &CoordinatorConfig,
     reg: Option<&Registry>,
     t3_root: Option<&Path>,
+    now: i64,
 ) -> HashMap<PoolKey, QuotaWindowView> {
     let mut quotas = HashMap::new();
     for entry in &cfg.pool {
@@ -152,7 +153,9 @@ pub fn collect_pool_quotas(
             _ => true,
         };
         let view = match (reg_allows, t3_root) {
-            (true, Some(root)) => quota_from_t3_cache(root, &entry.instance_id, &entry.model),
+            (true, Some(root)) => {
+                quota_from_t3_cache_at(root, &entry.instance_id, &entry.model, now)
+            }
             _ => QuotaWindowView::default(),
         };
         quotas.insert(pool_key(&entry.instance_id, &entry.model), view);
@@ -325,8 +328,8 @@ fn pool(
     let reg = Registry::load(paths)?;
     let cfg = coordinator_config(&reg)?;
     let t3_root = t3::t3_root().ok();
-    let quotas = collect_pool_quotas(&cfg, Some(&reg), t3_root.as_deref());
     let now = now_epoch_secs();
+    let quotas = collect_pool_quotas(&cfg, Some(&reg), t3_root.as_deref(), now);
     let current = current_pool_key(&cfg, current, current_model)?;
     let selection = select_coordinator(&cfg, &quotas, now, current);
     let proactive = proactive_rotate_recommended(&cfg, &quotas, current);

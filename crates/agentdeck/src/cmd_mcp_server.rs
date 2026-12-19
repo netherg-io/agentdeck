@@ -586,14 +586,11 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 .ok_or_else(|| anyhow::anyhow!("targets must be an array"))?;
             let root = agentdeck_core::t3::t3_root()?;
             let at = |t: Option<i64>| t.map(cmd_coordinator::format_utc_rfc3339);
-            let stale_seconds = agentdeck_core::registry::Registry::load(paths)
-                .ok()
-                .map_or(agentdeck_core::settings::DEFAULT_STALE_SECONDS, |reg| {
-                    agentdeck_core::settings::usage_poll(&reg).1
-                }) as i64;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
+            let stale_seconds = agentdeck_core::settings::usage_poll(
+                &agentdeck_core::registry::Registry::load(paths)?,
+            )
+            .1 as i64;
+            let now = cmd_coordinator::now_epoch_secs();
             let results: Vec<Value> = targets
                 .iter()
                 .map(|t| {
@@ -1058,8 +1055,9 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 observed.as_ref().and_then(|o| o.model.as_deref()),
             );
             let current = current_pair.as_ref().map(|(i, m)| (i.as_str(), m.as_str()));
-            let quotas = cmd_coordinator::collect_pool_quotas(&cfg, Some(&reg), t3_root.as_deref());
             let now = cmd_coordinator::now_epoch_secs();
+            let quotas =
+                cmd_coordinator::collect_pool_quotas(&cfg, Some(&reg), t3_root.as_deref(), now);
             let selection = select_coordinator(&cfg, &quotas, now, current);
             let proactive = cmd_coordinator::proactive_rotate_recommended(&cfg, &quotas, current);
             match selection {
@@ -1116,7 +1114,12 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 observed.as_ref().and_then(|o| o.model.as_deref()),
             );
             let current = current_pair.as_ref().map(|(i, m)| (i.as_str(), m.as_str()));
-            let quotas = cmd_coordinator::collect_pool_quotas(&cfg, Some(&reg), t3_root.as_deref());
+            let quotas = cmd_coordinator::collect_pool_quotas(
+                &cfg,
+                Some(&reg),
+                t3_root.as_deref(),
+                cmd_coordinator::now_epoch_secs(),
+            );
             let recommended_target =
                 match select_coordinator(&cfg, &quotas, cmd_coordinator::now_epoch_secs(), current)
                 {
