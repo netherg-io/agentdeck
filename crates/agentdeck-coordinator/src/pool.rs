@@ -30,6 +30,9 @@ pub struct QuotaWindowView {
     pub weekly_remaining_pct: Option<f64>,
     pub weekly_resets_at: Option<i64>,
     pub healthy: bool,
+    /// Epoch secs of T3's last usage probe (`usageLimits.checkedAt`).
+    #[serde(default)]
+    pub checked_at: Option<i64>,
 }
 
 impl QuotaWindowView {
@@ -47,6 +50,7 @@ impl QuotaWindowView {
             weekly_remaining_pct: Some(0.0),
             weekly_resets_at,
             healthy: true,
+            checked_at: None,
         }
     }
 }
@@ -192,6 +196,20 @@ fn window_matches_model(id: &str, kind: &str, label: &str, model: &str) -> bool 
 /// and weekly windows relevant to `model`. Only enabled T3 instances can be
 /// healthy. For those, a missing cache means unknown quota (assumed full).
 pub fn quota_from_t3_cache(t3_root: &Path, instance_id: &str, model: &str) -> QuotaWindowView {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    quota_from_t3_cache_at(t3_root, instance_id, model, now)
+}
+
+/// Same as [`quota_from_t3_cache`] at a fixed `now`: a window whose
+/// `resetsAt` has already passed counts as fully reset.
+pub fn quota_from_t3_cache_at(
+    t3_root: &Path,
+    instance_id: &str,
+    model: &str,
+    now: i64,
+) -> QuotaWindowView {
     if !matches!(
         agentdeck_core::t3::read_instance_enabled(t3_root, instance_id),
         Ok(Some(true))
@@ -211,6 +229,7 @@ pub fn quota_from_t3_cache(t3_root: &Path, instance_id: &str, model: &str) -> Qu
     let Some(limits) = cache.usage_limits else {
         return view;
     };
+    view.checked_at = limits.checked_at.as_deref().and_then(parse_epoch_rfc3339);
     // Several windows can share a duration (per-model buckets): keep the most
     // conservative remaining % among the ones matching this model.
     let mut five: Vec<(f64, Option<i64>)> = Vec::new();
@@ -228,8 +247,13 @@ pub fn quota_from_t3_cache(t3_root: &Path, instance_id: &str, model: &str) -> Qu
         ) {
             continue;
         }
-        let remaining = 100.0 - used;
         let resets = w.resets_at.as_deref().and_then(parse_epoch_rfc3339);
+        let already_reset = resets.is_some_and(|r| r <= now);
+        let (remaining, resets) = if already_reset {
+            (100.0, None)
+        } else {
+            (100.0 - used, resets)
+        };
         let text = format!(
             "{} {} {}",
             w.id,

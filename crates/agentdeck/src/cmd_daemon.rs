@@ -648,7 +648,8 @@ async fn watchdog_tick_with_controller<C: T3ThreadController, J: CheckpointJudge
     logged_no_endpoint: &mut bool,
 ) {
     let reg = Registry::load(paths).ok();
-    let quotas = cmd_coordinator::collect_pool_quotas(cfg, reg.as_ref(), Some(t3_root));
+    let quotas =
+        cmd_coordinator::collect_pool_quotas(cfg, reg.as_ref(), Some(t3_root), now_epoch_secs);
     let all_tasks = match tasks::load_and_reconcile(paths, Some(t3_root)) {
         Ok(store) => store.tasks,
         Err(e) => {

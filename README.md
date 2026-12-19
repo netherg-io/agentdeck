@@ -221,7 +221,9 @@ Built-in, enabled per machine with `agentdeck plugin enable <name>`:
   checklists and backlog grouped by T3 project, hides empty and completed
   checklists by default, and writes status-change reports to
   `coordinator/reports.jsonl` with desktop notifications. `quota_check`
-  reports the 5-hour and weekly quota left on T3 instances. Without the router,
+  reports the 5-hour and weekly quota left on T3 instances, counts windows past
+  their reset as full and flags a cache older than `stale_seconds` as `stale`.
+  Without the router,
   agents can check availability before `delegate_task`.
   `route_batch` is listed only while `router` is on.
   Disable removes the registrations and restores each harness

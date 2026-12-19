@@ -2262,7 +2262,7 @@ fn quota_check_reports_availability_per_instance() {
     std::fs::create_dir_all(t3.join("caches")).unwrap();
     std::fs::write(
         t3.join("userdata/settings.json"),
-        r#"{"providerInstances":{"spent":{"enabled":true},"full":{"enabled":true},"off":{"enabled":false}}}"#,
+        r#"{"providerInstances":{"spent":{"enabled":true},"full":{"enabled":true},"off":{"enabled":false},"reset":{"enabled":true}}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -2272,12 +2272,17 @@ fn quota_check_reports_availability_per_instance() {
     .unwrap();
     std::fs::write(
         t3.join("caches/spent.json"),
-        r#"{"status":"ready","usageLimits":{"windows":[{"id":"week","windowDurationMins":10080,"usedPercent":100.0,"resetsAt":"2099-11-21T06:00:00Z"}]}}"#,
+        r#"{"status":"ready","usageLimits":{"checkedAt":"2020-01-01T00:00:00Z","windows":[{"id":"week","windowDurationMins":10080,"usedPercent":100.0,"resetsAt":"2099-11-21T06:00:00Z"}]}}"#,
     )
     .unwrap();
     std::fs::write(
         t3.join("caches/full.json"),
         r#"{"status":"ready","usageLimits":{"windows":[{"id":"5h","windowDurationMins":300,"usedPercent":20.0}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        t3.join("caches/reset.json"),
+        r#"{"status":"ready","usageLimits":{"windows":[{"id":"5h","windowDurationMins":300,"usedPercent":100.0,"resetsAt":"2020-01-01T05:00:00Z"}]}}"#,
     )
     .unwrap();
     let t3_str = t3.to_string_lossy().into_owned();
@@ -2291,7 +2296,8 @@ fn quota_check_reports_availability_per_instance() {
             json!({"targets": [
                 {"instance": "spent", "model": "claude-opus-5-5"},
                 {"instance": "full", "model": "gpt-6.2-sol"},
-                {"instance": "off", "model": "gpt-6.2-sol"}
+                {"instance": "off", "model": "gpt-6.2-sol"},
+                {"instance": "reset", "model": "gpt-6.2-sol"}
             ]}),
         )],
     );
@@ -2302,6 +2308,14 @@ fn quota_check_reports_availability_per_instance() {
     assert_eq!(r[1]["available"], true, "{out}");
     assert_eq!(r[1]["five_hour_remaining_pct"], 80.0, "{out}");
     assert_eq!(r[2]["available"], false, "{out}");
+    assert_eq!(r[0]["checked_at"], "2020-01-01T00:00:00Z", "{out}");
+    assert_eq!(r[0]["stale"], true, "{out}");
+    assert!(r[0]["age_seconds"].as_i64().unwrap() > 900, "{out}");
+    assert_eq!(r[1]["stale"], true, "{out}");
+    assert_eq!(r[2]["stale"], false, "{out}");
+    assert_eq!(r[3]["available"], true, "{out}");
+    assert_eq!(r[3]["five_hour_remaining_pct"], 100.0, "{out}");
+    assert_eq!(r[3]["five_hour_resets_at"], Value::Null, "{out}");
 }
 
 #[test]
