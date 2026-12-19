@@ -598,7 +598,7 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                     let model = t["model"].as_str().unwrap_or("");
                     let q = agentdeck_coordinator::pool::quota_from_t3_cache_at(&root, instance, model, now);
                     let age_seconds = q.checked_at.map(|c| now.saturating_sub(c));
-                    let stale = q.healthy && age_seconds.is_none_or(|a| a > stale_seconds);
+                    let stale = age_seconds.map_or(q.healthy, |a| !(0..=stale_seconds).contains(&a));
                     let left = |p: Option<f64>| p.is_none_or(|p| p >= 1.0);
                     json!({
                         "instance": instance,
