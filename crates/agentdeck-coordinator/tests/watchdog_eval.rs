@@ -17,7 +17,7 @@ use agentdeck_coordinator::config::{CoordinatorConfig, CoordinatorPoolEntry};
 use agentdeck_coordinator::hygiene::{check_disk_ok, find_stale_worktrees, free_disk_gb};
 use agentdeck_coordinator::pool::{
     PoolKey, PoolSelection, QuotaWindowView, parse_epoch_rfc3339, pool_key, quota_from_t3_cache,
-    select_coordinator, should_proactively_rotate,
+    quota_from_t3_cache_at, select_coordinator, should_proactively_rotate,
 };
 use agentdeck_coordinator::t3_control::{
     HttpT3Controller, ObservedThread, T3ThreadController, is_quota_limit_message,
@@ -67,6 +67,7 @@ fn view(five: f64, weekly: f64) -> QuotaWindowView {
         weekly_remaining_pct: Some(weekly),
         weekly_resets_at: None,
         healthy: true,
+        checked_at: None,
     }
 }
 
@@ -1209,14 +1210,21 @@ fn quota_view_reads_5h_and_weekly_windows() {
             ]},
         }),
     );
-    let v = quota_from_t3_cache(&dir, "claude_a", "claude-opus-4-6");
+    let checked = parse_epoch_rfc3339("2026-11-13T10:00:00Z").unwrap();
+    let v = quota_from_t3_cache_at(&dir, "claude_a", "claude-opus-4-6", checked);
     assert!(v.healthy);
+    assert_eq!(v.checked_at, Some(checked));
     assert_eq!(v.five_hour_remaining_pct, Some(75.0));
     assert_eq!(v.weekly_remaining_pct, Some(60.0));
     assert_eq!(
         v.five_hour_resets_at,
         parse_epoch_rfc3339("2026-11-13T15:00:00Z")
     );
+    let after_session_reset = parse_epoch_rfc3339("2026-11-13T16:00:00Z").unwrap();
+    let v = quota_from_t3_cache_at(&dir, "claude_a", "claude-opus-4-6", after_session_reset);
+    assert_eq!(v.five_hour_remaining_pct, Some(100.0));
+    assert_eq!(v.five_hour_resets_at, None);
+    assert_eq!(v.weekly_remaining_pct, Some(60.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

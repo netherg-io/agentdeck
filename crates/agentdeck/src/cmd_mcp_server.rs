@@ -265,7 +265,7 @@ fn tools() -> Value {
         },
         {
             "name": "quota_check",
-            "description": "Live 5-hour and weekly quota left on T3 provider instances, from T3 usage caches. Without the router, consider checking before `delegate_task`. Unhealthy targets or those under 1% in a window report `available: false`. A missing cache reports unknown windows as available.",
+            "description": "Live 5-hour and weekly quota left on T3 provider instances, from T3 usage caches. Without the router, consider checking before `delegate_task`. Unhealthy targets or those under 1% in a window report `available: false`. A missing cache reports unknown windows as available. A window past its reset time counts as full. `stale: true` means T3 has not refreshed the cache within the usage stale threshold (see `checked_at`, `age_seconds`), so the numbers may be outdated.",
             "inputSchema": {
                 "type": "object",
                 "required": ["targets"],
@@ -586,12 +586,22 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                 .ok_or_else(|| anyhow::anyhow!("targets must be an array"))?;
             let root = agentdeck_core::t3::t3_root()?;
             let at = |t: Option<i64>| t.map(cmd_coordinator::format_utc_rfc3339);
+            let stale_seconds = agentdeck_core::registry::Registry::load(paths)
+                .ok()
+                .map_or(agentdeck_core::settings::DEFAULT_STALE_SECONDS, |reg| {
+                    agentdeck_core::settings::usage_poll(&reg).1
+                }) as i64;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
             let results: Vec<Value> = targets
                 .iter()
                 .map(|t| {
                     let instance = t["instance"].as_str().unwrap_or("");
                     let model = t["model"].as_str().unwrap_or("");
-                    let q = agentdeck_coordinator::pool::quota_from_t3_cache(&root, instance, model);
+                    let q = agentdeck_coordinator::pool::quota_from_t3_cache_at(&root, instance, model, now);
+                    let age_seconds = q.checked_at.map(|c| now.saturating_sub(c));
+                    let stale = q.healthy && age_seconds.is_none_or(|a| a > stale_seconds);
                     let left = |p: Option<f64>| p.is_none_or(|p| p >= 1.0);
                     json!({
                         "instance": instance,
@@ -602,6 +612,9 @@ async fn call(paths: &Paths, name: &str, args: &Value) -> anyhow::Result<Value> 
                         "five_hour_resets_at": at(q.five_hour_resets_at),
                         "weekly_remaining_pct": q.weekly_remaining_pct,
                         "weekly_resets_at": at(q.weekly_resets_at),
+                        "checked_at": at(q.checked_at),
+                        "age_seconds": age_seconds,
+                        "stale": stale,
                     })
                 })
                 .collect();
